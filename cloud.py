@@ -86,8 +86,10 @@ def save_cache():
 _save_state = bot.save_state
 
 
-def save_state(state):
-    _save_state(state)
+bot.save_state = _save_state      # во время проверки только файл, в репозиторий после отправки
+
+
+def sync():
     if os.environ.get("GIT_SYNC") != "1": return
     git = lambda *a: subprocess.run(["git", "-C", HERE, *a]).returncode
     git("add", "state.json")
@@ -98,7 +100,6 @@ def save_state(state):
     print("ВНИМАНИЕ: state.json не отправлен в репозиторий")
 
 
-bot.save_state = save_state
 
 
 def send(cfg, text):
@@ -119,6 +120,29 @@ def send(cfg, text):
         except Exception as e:
             print("Telegram ошибка:", type(e).__name__); time.sleep(3 + k)
     return False
+
+
+def short_entry(cfg, sym, d, c, l15, out):
+    """Одна строка на монету; расчёт позиции тот же, что в bot.msg_entry."""
+    stop_pct = abs(c - l15) / c * 100
+    pos_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100 / (stop_pct / 100)
+    return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(l15)} "
+            f"({stop_pct:.1f}%), позиция {pos_usd:.0f}$")
+
+
+bot.msg_entry = short_entry
+
+
+def pack(title, lines, limit=3900):
+    """Одно сообщение; на части делится только если не влезает в лимит Telegram."""
+    parts, cur = [], title
+    for line in lines:
+        line = line.replace("\n", " ")
+        if len(cur) + len(line) + 1 > limit:
+            parts.append(cur); cur = line
+        else:
+            cur += "\n" + line
+    return parts + [cur]
 
 
 def slot(t):
@@ -160,7 +184,7 @@ def main():
     if not state.get("started"):
         send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, депозит {cfg['deposit_usd']}$, "
                   f"риск {cfg['risk_percent']}%.")
-        state["started"] = True; save_state(state)
+        state["started"] = True; bot.save_state(state); sync()
     load_cache()
     end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
     while time.time() < end:
@@ -170,9 +194,15 @@ def main():
             watch = watch_list(coins, state)
             send(cfg, f"🔄 Проверка {stamp(now)} (UTC+7). Монет: {len(watch)}, "
                       f"открытых позиций: {len(state['pos'])}.")
-            state["slot"] = slot(now - 60); save_state(state)
+            state["slot"] = slot(now - 60); bot.save_state(state); sync()
             prefetch(watch)
-            fails = bot.cycle({**cfg, "coins": watch}, state, lambda t: send(cfg, t))
+            found = []
+            fails = bot.cycle({**cfg, "coins": watch}, state, found.append)
+            title = (f"Итог проверки {stamp(now)}: сигналов {len(found)}, риск на сделку {cfg['risk_percent']}%. "
+                     "Стоп ставь ордером на бирже; выход по развороту 1ч я напишу."
+                     if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
+            for part in pack(title, found): send(cfg, part)
+            sync()
             print(f"{stamp(time.time())} цикл: {time.time() - now:.0f} с, без данных {fails}, "
                   f"позиций {len(state['pos'])}", flush=True)
             if fails >= len(watch) // 2:
