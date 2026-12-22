@@ -3,7 +3,11 @@
 import getpass, json, re, subprocess, sys, urllib.request
 REPO = "mkovalenko008/supertrend-bot"
 
-token = getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip()
+clip = subprocess.run(["pbpaste"], capture_output=True, text=True).stdout.strip() if sys.platform == "darwin" else ""
+if re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", clip):
+    token = clip; print("Токен взят из буфера обмена.")
+else:
+    token = getpass.getpass("Токен от @BotFather (ввод скрыт): ").strip()
 if not re.fullmatch(r"\d+:[A-Za-z0-9_-]{30,}", token):
     sys.exit("Это не похоже на токен. Запустите ещё раз.")
 try:
