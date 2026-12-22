@@ -11,6 +11,8 @@ CACHE_PATH = os.path.join(HERE, "cache.json.gz")
 API = "https://api.bitget.com/api/v2/mix/market/"
 GRAN = {5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H"}
 CACHE, FRESH = {}, {}
+PERIOD = 7200                                    # проверка раз в 2 часа
+TZ = 7 * 3600                                    # время в сообщениях и границы периодов: UTC+7
 _lock, _next = threading.Lock(), [0.0]
 
 
@@ -119,6 +121,19 @@ def send(cfg, text):
     return False
 
 
+def slot(t):
+    return int(t + TZ) // PERIOD
+
+
+def stamp(t):
+    return time.strftime("%d.%m.%Y %H:%M", time.gmtime(t + TZ))
+
+
+def watch_list(coins, state):
+    """Монеты из списка плюс все с открытой позицией, даже если они из списка выпали."""
+    return coins + [c for c in state["pos"] if c not in coins]
+
+
 def config():
     cfg = dict(bot.DEFAULT)
     cfg.update(json.load(open(os.path.join(HERE, "settings.json"), encoding="utf-8")))
@@ -148,20 +163,21 @@ def main():
         state["started"] = True; save_state(state)
     load_cache()
     end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
-    last = None; bad = 0; alerted = False
     while time.time() < end:
-        now = time.time(); bar = int(now) // 300
-        if bar != last and (now % 300 >= 10 or last is None):
-            last = bar
-            prefetch(coins)
-            fails = bot.cycle(cfg, state, lambda t: send(cfg, t))
-            print(f"{datetime.now():%H:%M} цикл: {time.time() - now:.0f} с, без данных {fails}, "
+        now = time.time()
+        # +60 с: 5-минутная свеча на границе периода уже закрыта
+        if slot(now - 60) != state.get("slot"):
+            watch = watch_list(coins, state)
+            send(cfg, f"🔄 Проверка {stamp(now)} (UTC+7). Монет: {len(watch)}, "
+                      f"открытых позиций: {len(state['pos'])}.")
+            state["slot"] = slot(now - 60); save_state(state)
+            prefetch(watch)
+            fails = bot.cycle({**cfg, "coins": watch}, state, lambda t: send(cfg, t))
+            print(f"{stamp(time.time())} цикл: {time.time() - now:.0f} с, без данных {fails}, "
                   f"позиций {len(state['pos'])}", flush=True)
-            bad = bad + 1 if fails >= len(coins) // 2 else 0
-            if bad >= 3 and not alerted:
-                send(cfg, "⚠️ Бот не может получить данные с Bitget уже 3 цикла подряд."); alerted = True
-            if bad == 0: alerted = False
-        time.sleep(5)
+            if fails >= len(watch) // 2:
+                send(cfg, "⚠️ Бот не смог получить данные с Bitget по большинству монет.")
+        time.sleep(20)
     save_cache()
 
 

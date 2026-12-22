@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Топ-200 монет Coinbase по суточному объёму из тех, что есть на Bitget USDT-фьючерсах."""
+"""Топ-300 монет Coinbase по суточному объёму из тех, что есть на Bitget USDT-фьючерсах."""
 import json, urllib.request
 def get(u): return json.load(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "supertrend-bot"}), timeout=30))
 CB, BG = "https://api.exchange.coinbase.com/", "https://api.bitget.com/api/v2/mix/market/"
@@ -16,7 +16,7 @@ for c in sorted(vol, key=vol.get, reverse=True):
     if c + "USDT" not in have: continue
     n = len(get(BG + f"candles?symbol={c}USDT&productType=USDT-FUTURES&granularity=4H&limit=200")["data"])
     if n >= 162: coins.append(c)        # bot.py требует минимум 160 свечей 4ч
-    if len(coins) == 200: break
+    if len(coins) == 300: break
 s = json.load(open("settings.json"))
 s["coins"] = coins
 json.dump(s, open("settings.json", "w"), indent=1)
