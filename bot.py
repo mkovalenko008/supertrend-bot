@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+Бот-уведомления: Мультитаймфрейм SuperTrend (основная стратегия).
+
+Правила (те же, что в индикаторе и в бэктесте):
+  ВХОД   : 5м, 15м, 30м и 1ч тренды в одну сторону + 4ч тренд туда же (ATR 150, множитель 12);
+           цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
+           Необязательно: фильтр BTC 4ч (btc_filter в config.json).
+  СТОП   : за 15-минутной линией на момент входа (стоп-ордер на бирже, не двигается).
+  ВЫХОД  : когда 1-часовой тренд разворачивается. Тейка нет. После стопа можно входить снова.
+
+Запуск:
+  python3 bot.py          работает и присылает сигналы в Telegram
+  python3 bot.py --dry    один проход: покажет состояние монет, ничего не отправляет
+  python3 bot.py --test   отправит тестовое сообщение в Telegram
+Нужен только Python 3.8+, сторонние библиотеки не требуются.
+"""
+import json, os, sys, time, bisect, urllib.request, urllib.parse
+from datetime import datetime
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CFG_PATH = os.path.join(HERE, "config.json")
+STATE_PATH = os.path.join(HERE, "state.json")
+
+DEFAULT = {
+    "telegram_token": "",
+    "telegram_chat_id": "",
+    "deposit_usd": 1000,
+    "risk_percent": 0.5,
+    "btc_filter": False,
+    "max_dist_5m_percent": 2.0,
+    "max_dist_1h_percent": 20.0,
+    "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
+              "TRUMP WLD XRP ZEC").split(),
+}
+TF = ((5, 3), (15, 2), (30, 2), (60, 1), (240, 1))   # (минут, страниц по 1000 свечей)
+NAMES = {5: "5м", 15: "15м", 30: "30м", 60: "1ч", 240: "4ч"}
+
+
+def load_cfg():
+    cfg = dict(DEFAULT)
+    if os.path.exists(CFG_PATH):
+        cfg.update(json.load(open(CFG_PATH, encoding="utf-8")))
+    else:
+        json.dump(DEFAULT, open(CFG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+        print("Создал config.json — впиши туда telegram_token и запусти снова.")
+    return cfg
+
+
+def save_cfg(cfg):
+    json.dump(cfg, open(CFG_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
+
+def load_state():
+    if os.path.exists(STATE_PATH):
+        return json.load(open(STATE_PATH, encoding="utf-8"))
+    return {"pos": {}}
+
+
+def save_state(state):
+    tmp = STATE_PATH + ".tmp"
+    json.dump(state, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_PATH)
+
+
+def http(url, data=None, tries=4):
+    last = None
+    for k in range(tries):
+        try:
+            req = urllib.request.Request(url, data=data, headers={"User-Agent": "supertrend-bot"})
+            return json.load(urllib.request.urlopen(req, timeout=20))
+        except Exception as e:
+            last = e
+            time.sleep(1 + k)
+    raise last
+
+
+# ---------- SuperTrend (как в индикаторе: ATR по Уайлдеру, 150 / x12) ----------
+def st(bars, L=150, M=12.0):
+    atr = None; trs = []; res = []; upL = dnL = None; trend = 1; pc = None
+    for i, (ts, (o, h, l, c)) in enumerate(bars):
+        tr = h - l if pc is None else max(h - l, abs(h - pc), abs(l - pc)); trs.append(tr)
+        if i < L - 1: atr = None
+        elif i == L - 1: atr = sum(trs) / L
+        else: atr = (atr * (L - 1) + tr) / L
+        if atr is None:
+            res.append((trend, None)); pc = c; continue
+        up = c - M * atr; dn = c + M * atr
+        up1 = upL if upL is not None else up; dn1 = dnL if dnL is not None else dn
+        upL = max(up, up1) if pc is not None and pc > up1 else up
+        dnL = min(dn, dn1) if pc is not None and pc < dn1 else dn
+        if trend == -1 and c > dn1: trend = 1
+        elif trend == 1 and c < up1: trend = -1
+        res.append((trend, upL if trend == 1 else dnL)); pc = c
+    return res
+
+
+def kline(sym, interval, pages=1):
+    out = {}; end = None
+    for _ in range(pages):
+        q = {"category": "linear", "symbol": sym, "interval": str(interval), "limit": 1000}
+        if end: q["end"] = end
+        r = http("https://api.bybit.com/v5/market/kline?" + urllib.parse.urlencode(q))
+        lst = r.get("result", {}).get("list", [])
+        if not lst: break
+        for x in lst: out[int(x[0])] = tuple(float(v) for v in x[1:5])
+        end = int(lst[-1][0]) - 1
+        if len(lst) < 1000: break
+    return sorted(out.items())
+
+
+def tf_states(sym):
+    """Состояние всех таймфреймов на последней закрытой 5м свече.
+    Для каждого ТФ берётся последняя ЗАКРЫТАЯ свеча до текущей — ровно как в индикаторе и бэктесте."""
+    now = int(time.time() * 1000)
+    b5 = kline(sym, 5, 3)
+    if not b5: return None
+    if b5[-1][0] + 300000 > now: b5 = b5[:-1]
+    T, (o, h, l, c) = b5[-1]
+    out = {}
+    for m, pages in TF:
+        bars = b5 if m == 5 else kline(sym, m, pages)
+        if len(bars) < 160: return None
+        res = st(bars)
+        ts = [x[0] for x in bars]
+        k = T // (m * 60000) * (m * 60000)
+        i = bisect.bisect_left(ts, k) - 1
+        if i < 0 or res[i][1] is None: return None
+        out[m] = res[i]
+    return T, c, out, b5
+
+
+def btc_dir():
+    bars = kline("BTCUSDT", 240, 1)
+    res = st(bars); ts = [x[0] for x in bars]
+    k = int(time.time() * 1000) // (240 * 60000) * (240 * 60000)
+    i = bisect.bisect_left(ts, k) - 1
+    return res[i][0]
+
+
+def signal(cfg, c, out, btc=None):
+    t = {m: s[0] for m, s in out.items()}; L = {m: s[1] for m, s in out.items()}
+    d = t[5]
+    if any(t[m] != d for m in (15, 30, 60, 240)): return 0, None, None
+    d5 = abs(c - L[5]) / c * 100; d60 = abs(c - L[60]) / c * 100
+    if d5 > cfg["max_dist_5m_percent"] or d60 > cfg["max_dist_1h_percent"]: return 0, d5, d60
+    if (d == 1 and L[15] >= c) or (d == -1 and L[15] <= c): return 0, d5, d60
+    if abs(c - L[15]) / c * 100 < 0.3: return 0, d5, d60
+    if btc is not None and btc != d: return 0, d5, d60
+    return d, d5, d60
+
+
+def fp(x):
+    return f"{x:.6g}" if x < 1 else f"{x:,.2f}"
+
+
+# ---------- Telegram ----------
+def tg_send(cfg, text):
+    url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": cfg["telegram_chat_id"], "text": text}).encode()
+    http(url, data)
+
+
+def ensure_chat(cfg):
+    if cfg["telegram_chat_id"]: return True
+    r = http(f"https://api.telegram.org/bot{cfg['telegram_token']}/getUpdates")
+    msgs = [u["message"] for u in r.get("result", []) if "message" in u]
+    if not msgs:
+        print("Напиши своему боту в Telegram любое сообщение (например /start) и запусти снова.")
+        return False
+    cfg["telegram_chat_id"] = str(msgs[-1]["chat"]["id"]); save_cfg(cfg)
+    print("Нашёл чат:", cfg["telegram_chat_id"])
+    return True
+
+
+def msg_entry(cfg, sym, d, c, l15, out):
+    stop_pct = abs(c - l15) / c * 100
+    risk_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100
+    pos_usd = risk_usd / (stop_pct / 100)
+    pos_txt = f"{pos_usd:,.0f}".replace(",", " ")
+    side = "ЛОНГ" if d == 1 else "ШОРТ"
+    return (f"{'🟢' if d == 1 else '🔴'} {side} {sym}\n"
+            f"Вход ~ {fp(c)} (закрытие 5м)\n"
+            f"Стоп: {fp(l15)}  (за 15м линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
+            f"Позиция: {pos_txt}$ ({pos_usd / cfg['deposit_usd'] * 100:.1f}% депозита), "
+            f"риск {cfg['risk_percent']}% = {risk_usd:.1f}$\n"
+            f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
+            f"Тейка нет: выход, когда 1ч тренд развернётся — я напишу.")
+
+
+def cycle(cfg, state, send, dry=False):
+    btc = None
+    if cfg["btc_filter"]:
+        try: btc = btc_dir()
+        except Exception as e: print("BTC filter error:", e)
+    fails = 0
+    for sym in cfg["coins"]:
+        s = sym + "USDT"
+        try:
+            r = tf_states(s)
+        except Exception as e:
+            print(datetime.now().strftime("%H:%M"), s, "ошибка:", e); fails += 1; time.sleep(0.5); continue
+        if r is None:
+            fails += 1; continue
+        T, c, out, b5 = r
+        t60, l60 = out[60]
+        pos = state["pos"].get(sym)
+        d, d5, d60 = signal(cfg, c, out, btc)
+        if dry:
+            arrows = " ".join(("▲" if out[m][0] == 1 else "▼") for m, _ in TF)
+            print(f"{sym:6} {arrows}  до 5м линии {d5 if d5 is not None else float('nan'):5.1f}%  "
+                  f"до 1ч линии {d60 if d60 is not None else float('nan'):5.1f}%  "
+                  f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}")
+            time.sleep(0.1); continue
+        if pos:
+            hit = None
+            for ts, (o_, h_, l_, c_) in b5:
+                if ts <= pos["time"]: continue
+                if (pos["dir"] == 1 and l_ <= pos["stop"]) or (pos["dir"] == -1 and h_ >= pos["stop"]):
+                    hit = ts; break
+            if hit:
+                send(f"❌ СТОП {sym}: цена дошла до {fp(pos['stop'])}. Позиция закрыта, жду новый сигнал.")
+                del state["pos"][sym]; save_state(state)
+            elif t60 != pos["dir"]:
+                pl = (c / pos["entry"] - 1) * 100 * pos["dir"]
+                send(f"⚪ ВЫХОД {sym}: 1ч тренд развернулся — закрывай {'лонг' if pos['dir'] == 1 else 'шорт'} "
+                     f"и убери стоп-ордер.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча).")
+                del state["pos"][sym]; save_state(state)
+        elif d:
+            send(msg_entry(cfg, sym, d, c, out[15][1], out))
+            state["pos"][sym] = {"dir": d, "entry": c, "stop": out[15][1], "time": T}; save_state(state)
+        time.sleep(0.15)
+    return fails
+
+
+def main():
+    args = sys.argv[1:]
+    cfg = load_cfg()
+    dry = "--dry" in args
+    if dry:
+        print(f"Проверка {len(cfg['coins'])} монет (Bybit), {datetime.now():%d.%m %H:%M}")
+        print("порядок: 5м 15м 30м 1ч 4ч")
+        cycle(cfg, {"pos": {}}, print, dry=True); return
+    if not cfg["telegram_token"]:
+        print("Впиши telegram_token в config.json (получить у @BotFather)."); return
+    if not ensure_chat(cfg): return
+
+    def send(text):
+        print(datetime.now().strftime("%d.%m %H:%M"), text.replace("\n", " | "))
+        try: tg_send(cfg, text)
+        except Exception as e: print("Telegram ошибка:", e)
+
+    if "--test" in args:
+        send("✅ Тест: бот на связи."); return
+    state = load_state()
+    send(f"✅ Бот запущен. Слежу за {len(cfg['coins'])} монетами, депозит {cfg['deposit_usd']}$, "
+         f"риск {cfg['risk_percent']}%, фильтр BTC {'вкл' if cfg['btc_filter'] else 'выкл'}.")
+    last = None; bad = 0; alerted = False
+    while True:
+        now = time.time(); bar = int(now) // 300
+        if bar != last and (now % 300 >= 10 or last is None):
+            last = bar
+            fails = cycle(cfg, state, send)
+            bad = bad + 1 if fails >= len(cfg["coins"]) // 2 else 0
+            if bad >= 3 and not alerted:
+                send("⚠️ Бот не может получить данные с Bybit уже 3 цикла подряд."); alerted = True
+            if bad == 0: alerted = False
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

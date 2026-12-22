@@ -1,0 +1,26 @@
+# SuperTrend-бот: сигналы в Telegram, работает на GitHub Actions
+
+Правила в `bot.py` (не менялся). `cloud.py` берёт свечи с Bitget USDT-фьючерсов и запускает цикл каждые 5 минут.
+Один запуск работает около 5,5 часов и сам запускает следующий.
+
+| Что | Где / команда |
+|---|---|
+| Логи | вкладка Actions → bot |
+| Открытые позиции | `state.json` |
+| Депозит, риск, монеты | `settings.json` |
+| Токен и ID чата | GitHub Secrets (`python3 setup_secrets.py`) |
+
+Остановить:
+
+    gh workflow disable bot.yml -R mkovalenko008/supertrend-bot
+    gh run list -R mkovalenko008/supertrend-bot -s in_progress
+    gh run cancel НОМЕР -R mkovalenko008/supertrend-bot
+
+Запустить снова (после остановки):
+
+    gh workflow enable bot.yml -R mkovalenko008/supertrend-bot
+    gh workflow run bot.yml -R mkovalenko008/supertrend-bot
+
+Перезапустить: отменить текущий запуск (`gh run cancel`) и выполнить `gh workflow run`.
+
+Обновить список монет: `python3 pick_coins.py`, затем commit и push.

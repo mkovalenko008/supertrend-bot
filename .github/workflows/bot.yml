@@ -1,0 +1,55 @@
+name: bot
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [run, dry, test]
+        default: run
+  schedule:
+    - cron: "17 * * * *"   # страховка, если цепочка запусков оборвалась
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: bot-${{ inputs.mode || 'run' }}
+  cancel-in-progress: false
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      MODE: ${{ inputs.mode || 'run' }}
+      HAS_SECRETS: ${{ secrets.TELEGRAM_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/cache/restore@v4
+        with:
+          path: cache.json.gz
+          key: candles-${{ github.run_id }}
+          restore-keys: candles-
+      - name: Бот
+        if: env.MODE == 'dry' || env.HAS_SECRETS == 'true'
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          GIT_SYNC: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 cloud.py
+      - uses: actions/cache/save@v4
+        if: env.MODE == 'run' && env.HAS_SECRETS == 'true' && success()
+        with:
+          path: cache.json.gz
+          key: candles-${{ github.run_id }}
+      - name: Следующий запуск
+        if: ${{ !cancelled() && env.MODE == 'run' && env.HAS_SECRETS == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ job.status }}" != "success" ]; then sleep 120; fi
+          gh workflow run bot.yml --ref main -f mode=run

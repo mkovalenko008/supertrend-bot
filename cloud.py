@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Запуск bot.py на GitHub Actions. Правила стратегии целиком в bot.py, здесь только
+свечи (Bitget USDT-фьючерсы), доставка сообщений, сохранение state.json и цикл."""
+import gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import bot
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE_PATH = os.path.join(HERE, "cache.json.gz")
+API = "https://api.bitget.com/api/v2/mix/market/"
+GRAN = {5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H"}
+CACHE, FRESH = {}, {}
+_lock, _next = threading.Lock(), [0.0]
+
+
+def api(path, **q):
+    q["productType"] = "USDT-FUTURES"
+    with _lock:                                  # не чаще ~14 запросов в секунду
+        wait = _next[0] - time.time()
+        _next[0] = max(_next[0], time.time()) + 0.07
+    if wait > 0: time.sleep(wait)
+    r = bot.http(API + path + "?" + urllib.parse.urlencode(q))
+    if r.get("code") != "00000": raise RuntimeError(f"Bitget: {r.get('msg')}")
+    return r["data"]
+
+
+def rows(data):
+    return {int(x[0]): tuple(float(v) for v in x[1:5]) for x in data}
+
+
+def update(sym, m, pages):
+    """Та же глубина, что в bot.py (pages*1000 свечей); докачиваются только новые."""
+    need, step = pages * 1000, m * 60000
+    old = CACHE.get((sym, m))
+    missing = (int(time.time() * 1000) - max(old)) // step + 3 if old else need
+    if old and missing < 1000:
+        bars = dict(old)
+        bars.update(rows(api("candles", symbol=sym, granularity=GRAN[m], limit=max(missing, 5))))
+    else:
+        bars = rows(api("candles", symbol=sym, granularity=GRAN[m], limit=1000))
+        while bars and len(bars) < need:
+            more = rows(api("history-candles", symbol=sym, granularity=GRAN[m], limit=200, endTime=min(bars)))
+            more = {t: v for t, v in more.items() if t not in bars}
+            if not more: break
+            bars.update(more)
+    bars = {t: bars[t] for t in sorted(bars)[-need:]}
+    CACHE[(sym, m)] = bars
+    return list(bars.items())
+
+
+def prefetch(coins):
+    FRESH.clear()
+    def one(key):
+        try: FRESH[key[:2]] = update(*key)
+        except Exception as e: FRESH[key[:2]] = e
+    keys = [(c + "USDT", m, p) for c in coins for m, p in bot.TF]
+    with ThreadPoolExecutor(8) as ex: list(ex.map(one, keys))
+
+
+def kline(sym, interval, pages=1):
+    r = FRESH.get((sym, int(interval)))
+    if r is None: r = update(sym, int(interval), pages)
+    if isinstance(r, Exception): raise r
+    return r
+
+
+bot.kline = kline
+
+
+def load_cache():
+    try:
+        for s, m, b in json.load(gzip.open(CACHE_PATH, "rt")):
+            CACHE[(s, m)] = {t: tuple(v) for t, *v in b}
+    except Exception as e:
+        print("Кэш свечей не загружен:", type(e).__name__)
+
+
+def save_cache():
+    with gzip.open(CACHE_PATH, "wt", compresslevel=3) as f:
+        json.dump([[s, m, [[t, *v] for t, v in b.items()]] for (s, m), b in CACHE.items()], f)
+
+
+_save_state = bot.save_state
+
+
+def save_state(state):
+    _save_state(state)
+    if os.environ.get("GIT_SYNC") != "1": return
+    git = lambda *a: subprocess.run(["git", "-C", HERE, *a]).returncode
+    git("add", "state.json")
+    if git("diff", "--cached", "--quiet") != 0: git("commit", "-qm", "state [skip ci]")
+    for k in range(5):
+        if git("push", "-q") == 0: return
+        git("pull", "-q", "--rebase"); time.sleep(2 + k)
+    print("ВНИМАНИЕ: state.json не отправлен в репозиторий")
+
+
+bot.save_state = save_state
+
+
+def send(cfg, text):
+    print(datetime.now().strftime("%d.%m %H:%M"), text.replace("\n", " | "))
+    url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
+    data = urllib.parse.urlencode({"chat_id": cfg["telegram_chat_id"], "text": text}).encode()
+    for k in range(6):
+        try:
+            urllib.request.urlopen(url, data=data, timeout=20).read()
+            time.sleep(1.1)                      # лимит Telegram: около 1 сообщения в секунду
+            return True
+        except urllib.error.HTTPError as e:
+            wait = 3 + k
+            if e.code == 429:
+                try: wait = json.load(e)["parameters"]["retry_after"] + 1
+                except Exception: pass
+            print("Telegram ошибка: HTTP", e.code); time.sleep(wait)
+        except Exception as e:
+            print("Telegram ошибка:", type(e).__name__); time.sleep(3 + k)
+    return False
+
+
+def config():
+    cfg = dict(bot.DEFAULT)
+    cfg.update(json.load(open(os.path.join(HERE, "settings.json"), encoding="utf-8")))
+    cfg["telegram_token"] = os.environ.get("TELEGRAM_TOKEN", "").strip()
+    cfg["telegram_chat_id"] = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    return cfg
+
+
+def main():
+    mode = os.environ.get("MODE") or (sys.argv[1] if len(sys.argv) > 1 else "run")
+    cfg = config(); coins = cfg["coins"]
+    if mode == "dry":
+        load_cache(); prefetch(coins)
+        print(f"Проверка {len(coins)} монет (Bitget), {datetime.now():%d.%m %H:%M} UTC")
+        print("порядок: 5м 15м 30м 1ч 4ч")
+        fails = bot.cycle(cfg, {"pos": {}}, print, dry=True)
+        print("Монет без данных:", fails)
+        sys.exit(1 if fails > len(coins) // 10 else 0)
+    if not (cfg["telegram_token"] and cfg["telegram_chat_id"]):
+        print("Секреты TELEGRAM_TOKEN и TELEGRAM_CHAT_ID не заданы."); sys.exit(1)
+    if mode == "test":
+        sys.exit(0 if send(cfg, "✅ Тест: бот на связи (GitHub).") else 1)
+    state = bot.load_state()
+    if not state.get("started"):
+        send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, депозит {cfg['deposit_usd']}$, "
+                  f"риск {cfg['risk_percent']}%.")
+        state["started"] = True; save_state(state)
+    load_cache()
+    end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
+    last = None; bad = 0; alerted = False
+    while time.time() < end:
+        now = time.time(); bar = int(now) // 300
+        if bar != last and (now % 300 >= 10 or last is None):
+            last = bar
+            prefetch(coins)
+            fails = bot.cycle(cfg, state, lambda t: send(cfg, t))
+            print(f"{datetime.now():%H:%M} цикл: {time.time() - now:.0f} с, без данных {fails}, "
+                  f"позиций {len(state['pos'])}", flush=True)
+            bad = bad + 1 if fails >= len(coins) // 2 else 0
+            if bad >= 3 and not alerted:
+                send(cfg, "⚠️ Бот не может получить данные с Bitget уже 3 цикла подряд."); alerted = True
+            if bad == 0: alerted = False
+        time.sleep(5)
+    save_cache()
+
+
+if __name__ == "__main__":
+    main()
