@@ -305,5 +305,8 @@
   "1000BONK",
   "BGB",
   "JUP"
- ]
+ ],
+ "ma_filter": true,
+ "ma_period": 125,
+ "ma_slope_bars": 30
 }

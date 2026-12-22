@@ -30,6 +30,9 @@ DEFAULT = {
     "btc_filter": False,
     "max_dist_5m_percent": 2.0,
     "max_dist_1h_percent": 20.0,
+    "ma_filter": True,
+    "ma_period": 125,
+    "ma_slope_bars": 30,
     "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
               "TRUMP WLD XRP ZEC").split(),
 }
@@ -138,7 +141,17 @@ def btc_dir():
     return res[i][0]
 
 
-def signal(cfg, c, out, btc=None):
+def ma_ok(cfg, closes, d):
+    """Фильтр боковика: цена по нужную сторону SMA и SMA наклонена туда же.
+    closes — закрытия закрытых 5м свечей; если их мало, сделку пропускаем."""
+    n, k = cfg["ma_period"], cfg["ma_slope_bars"]
+    if closes is None or len(closes) < n + k: return False
+    now = sum(closes[-n:]) / n
+    before = sum(closes[-n - k:-k]) / n
+    return (closes[-1] - now) * d > 0 and (now - before) * d > 0
+
+
+def signal(cfg, c, out, btc=None, closes=None):
     t = {m: s[0] for m, s in out.items()}; L = {m: s[1] for m, s in out.items()}
     d = t[5]
     if any(t[m] != d for m in (15, 30, 60, 240)): return 0, None, None
@@ -147,6 +160,7 @@ def signal(cfg, c, out, btc=None):
     if (d == 1 and L[15] >= c) or (d == -1 and L[15] <= c): return 0, d5, d60
     if abs(c - L[15]) / c * 100 < 0.3: return 0, d5, d60
     if btc is not None and btc != d: return 0, d5, d60
+    if cfg["ma_filter"] and not ma_ok(cfg, closes, d): return 0, d5, d60
     return d, d5, d60
 
 
@@ -179,12 +193,15 @@ def msg_entry(cfg, sym, d, c, l15, out):
     pos_usd = risk_usd / (stop_pct / 100)
     pos_txt = f"{pos_usd:,.0f}".replace(",", " ")
     side = "ЛОНГ" if d == 1 else "ШОРТ"
+    ma_txt = (f"MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, "
+              f"наклон {'вверх' if d == 1 else 'вниз'}\n") if cfg["ma_filter"] else ""
     return (f"{'🟢' if d == 1 else '🔴'} {side} {sym}\n"
             f"Вход ~ {fp(c)} (закрытие 5м)\n"
             f"Стоп: {fp(l15)}  (за 15м линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
             f"Позиция: {pos_txt}$ ({pos_usd / cfg['deposit_usd'] * 100:.1f}% депозита), "
             f"риск {cfg['risk_percent']}% = {risk_usd:.1f}$\n"
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
+            f"{ma_txt}"
             f"Тейка нет: выход, когда 1ч тренд развернётся — я напишу.")
 
 
@@ -205,10 +222,12 @@ def cycle(cfg, state, send, dry=False):
         T, c, out, b5 = r
         t60, l60 = out[60]
         pos = state["pos"].get(sym)
-        d, d5, d60 = signal(cfg, c, out, btc)
+        closes = [x[1][3] for x in b5]
+        d, d5, d60 = signal(cfg, c, out, btc, closes)
         if dry:
             arrows = " ".join(("▲" if out[m][0] == 1 else "▼") for m, _ in TF)
-            print(f"{sym:6} {arrows}  до 5м линии {d5 if d5 is not None else float('nan'):5.1f}%  "
+            ma = ("ок" if ma_ok(cfg, closes, out[5][0]) else "боковик") if cfg["ma_filter"] else "выкл"
+            print(f"{sym:6} {arrows}  MA {ma:7}  до 5м линии {d5 if d5 is not None else float('nan'):5.1f}%  "
                   f"до 1ч линии {d60 if d60 is not None else float('nan'):5.1f}%  "
                   f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}")
             time.sleep(0.1); continue

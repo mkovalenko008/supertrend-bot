@@ -138,7 +138,9 @@ def short_entry(cfg, sym, d, c, l15, out):
     stop_pct = abs(c - l15) / c * 100
     pos_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100 / (stop_pct / 100)
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(l15)} "
-            f"({stop_pct:.1f}%), позиция {pos_usd:.0f}$")
+            f"({stop_pct:.1f}%), позиция {pos_usd:.0f}$"
+            + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
+               if cfg["ma_filter"] else ""))
 
 
 bot.msg_entry = short_entry
