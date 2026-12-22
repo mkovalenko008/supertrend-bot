@@ -196,6 +196,12 @@ def take(cfg, c, stop):
     return c + (c - stop) * cfg["take_rr"] if cfg["take_rr"] else None
 
 
+def max_lev(c, stop):
+    """Наибольшее плечо (изолированная маржа), при котором ликвидация ≈ в 1.5 раза дальше стопа.
+    2% — запас на поддерживающую маржу биржи; выше x10 не советуем."""
+    return max(1, min(10, int(1 / (1.5 * abs(c - stop) / c + 0.02))))
+
+
 def msg_entry(cfg, sym, d, c, stop, out):
     stop_pct = abs(c - stop) / c * 100
     tp = take(cfg, c, stop)
@@ -211,6 +217,7 @@ def msg_entry(cfg, sym, d, c, stop, out):
             f"Вход ~ {fp(c)} (закрытие 5м)\n"
             f"Стоп: {fp(stop)}  (за {NAMES[cfg['stop_tf']]} линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
             f"{tp_txt}"
+            f"Плечо: не выше x{max_lev(c, stop)}, маржа изолированная\n"
             f"Позиция: {pos_txt}$ ({pos_usd / cfg['deposit_usd'] * 100:.1f}% депозита), "
             f"риск {cfg['risk_percent']}% = {risk_usd:.1f}$\n"
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"

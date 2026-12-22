@@ -141,7 +141,7 @@ def short_entry(cfg, sym, d, c, stop, out):
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
             f"({stop_pct:.1f}%)"
             + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%)" if tp else "")
-            + f", позиция {pos_usd:.0f}$"
+            + f", позиция {pos_usd:.0f}$, плечо до x{bot.max_lev(c, stop)}"
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else ""))
 
