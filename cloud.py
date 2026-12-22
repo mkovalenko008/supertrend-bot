@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Запуск bot.py на GitHub Actions. Правила стратегии целиком в bot.py, здесь только
 свечи (Bitget USDT-фьючерсы), доставка сообщений, сохранение state.json и цикл."""
-import gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import bisect, gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import bot
@@ -68,6 +68,17 @@ def kline(sym, interval, pages=1):
 
 
 bot.kline = kline
+
+
+def btc_dir_1h():
+    """Направление SuperTrend BTC на последней закрытой 1ч свече (в bot.py фильтр был по 4ч)."""
+    bars = bot.kline("BTCUSDT", 60, 1)
+    res = bot.st(bars)
+    k = int(time.time() * 1000) // 3600000 * 3600000
+    return res[bisect.bisect_left([x[0] for x in bars], k) - 1][0]
+
+
+bot.btc_dir = btc_dir_1h
 
 
 def load_cache():

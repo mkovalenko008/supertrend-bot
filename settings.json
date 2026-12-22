@@ -1,7 +1,7 @@
 {
  "deposit_usd": 1000,
  "risk_percent": 0.5,
- "btc_filter": false,
+ "btc_filter": true,
  "max_dist_5m_percent": 2.0,
  "max_dist_1h_percent": 20.0,
  "coins": [
