@@ -6,8 +6,9 @@
   ВХОД   : 5м, 15м, 30м и 1ч тренды в одну сторону + 4ч тренд туда же (ATR 150, множитель 12);
            цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
            Необязательно: фильтр BTC 4ч (btc_filter в config.json).
-  СТОП   : за 15-минутной линией на момент входа (стоп-ордер на бирже, не двигается).
-  ВЫХОД  : когда 1-часовой тренд разворачивается. Тейка нет. После стопа можно входить снова.
+  СТОП   : за 30-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
+  ТЕЙК   : 1:2 от расстояния до стопа (take_rr; 0 — без тейка).
+  ВЫХОД  : по стопу, тейку или когда 1-часовой тренд разворачивается. Потом можно входить снова.
 
 Запуск:
   python3 bot.py          работает и присылает сигналы в Telegram
@@ -33,6 +34,8 @@ DEFAULT = {
     "ma_filter": True,
     "ma_period": 125,
     "ma_slope_bars": 30,
+    "stop_tf": 30,
+    "take_rr": 2,
     "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
               "TRUMP WLD XRP ZEC").split(),
 }
@@ -159,6 +162,7 @@ def signal(cfg, c, out, btc=None, closes=None):
     if d5 > cfg["max_dist_5m_percent"] or d60 > cfg["max_dist_1h_percent"]: return 0, d5, d60
     if (d == 1 and L[15] >= c) or (d == -1 and L[15] <= c): return 0, d5, d60
     if abs(c - L[15]) / c * 100 < 0.3: return 0, d5, d60
+    if (c - L[cfg["stop_tf"]]) * d <= 0.003 * c: return 0, d5, d60     # линия стопа: нужная сторона, не ближе 0.3%
     if btc is not None and btc != d: return 0, d5, d60
     if cfg["ma_filter"] and not ma_ok(cfg, closes, d): return 0, d5, d60
     return d, d5, d60
@@ -187,8 +191,16 @@ def ensure_chat(cfg):
     return True
 
 
-def msg_entry(cfg, sym, d, c, l15, out):
-    stop_pct = abs(c - l15) / c * 100
+def take(cfg, c, stop):
+    """Цена тейка: take_rr расстояний до стопа в сторону сделки; None, если тейк выключен."""
+    return c + (c - stop) * cfg["take_rr"] if cfg["take_rr"] else None
+
+
+def msg_entry(cfg, sym, d, c, stop, out):
+    stop_pct = abs(c - stop) / c * 100
+    tp = take(cfg, c, stop)
+    tp_txt = (f"Тейк: {fp(tp)}  (1:{cfg['take_rr']:g}, {stop_pct * cfg['take_rr']:.1f}%) — поставь тейк-ордер\n"
+              if tp else "")
     risk_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100
     pos_usd = risk_usd / (stop_pct / 100)
     pos_txt = f"{pos_usd:,.0f}".replace(",", " ")
@@ -197,12 +209,13 @@ def msg_entry(cfg, sym, d, c, l15, out):
               f"наклон {'вверх' if d == 1 else 'вниз'}\n") if cfg["ma_filter"] else ""
     return (f"{'🟢' if d == 1 else '🔴'} {side} {sym}\n"
             f"Вход ~ {fp(c)} (закрытие 5м)\n"
-            f"Стоп: {fp(l15)}  (за 15м линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
+            f"Стоп: {fp(stop)}  (за {NAMES[cfg['stop_tf']]} линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
+            f"{tp_txt}"
             f"Позиция: {pos_txt}$ ({pos_usd / cfg['deposit_usd'] * 100:.1f}% депозита), "
             f"риск {cfg['risk_percent']}% = {risk_usd:.1f}$\n"
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
             f"{ma_txt}"
-            f"Тейка нет: выход, когда 1ч тренд развернётся — я напишу.")
+            f"Если раньше стопа{' и тейка' if tp else ''} развернётся 1ч тренд — напишу закрывать.")
 
 
 def cycle(cfg, state, send, dry=False):
@@ -232,22 +245,34 @@ def cycle(cfg, state, send, dry=False):
                   f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}")
             time.sleep(0.1); continue
         if pos:
+            pd, tp = pos["dir"], pos.get("tp")      # у позиций, открытых до тейка, поля tp нет
             hit = None
             for ts, (o_, h_, l_, c_) in b5:
                 if ts <= pos["time"]: continue
-                if (pos["dir"] == 1 and l_ <= pos["stop"]) or (pos["dir"] == -1 and h_ >= pos["stop"]):
-                    hit = ts; break
-            if hit:
-                send(f"❌ СТОП {sym}: цена дошла до {fp(pos['stop'])}. Позиция закрыта, жду новый сигнал.")
-                del state["pos"][sym]; save_state(state)
-            elif t60 != pos["dir"]:
-                pl = (c / pos["entry"] - 1) * 100 * pos["dir"]
-                send(f"⚪ ВЫХОД {sym}: 1ч тренд развернулся — закрывай {'лонг' if pos['dir'] == 1 else 'шорт'} "
-                     f"и убери стоп-ордер.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча).")
+                # в одной свече и стоп, и тейк — считаем стопом
+                if (pd == 1 and l_ <= pos["stop"]) or (pd == -1 and h_ >= pos["stop"]): hit = "stop"; break
+                if tp and ((pd == 1 and h_ >= tp) or (pd == -1 and l_ <= tp)): hit = "tp"; break
+            risk_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100
+            orders = "стоп- и тейк-ордера" if tp else "стоп-ордер"
+            if hit == "stop":
+                send(f"❌ СТОП {sym}: цена дошла до {fp(pos['stop'])}, результат ≈ -{risk_usd:g}$. "
+                     f"Позиция закрыта{', убери тейк-ордер' if tp else ''}, жду новый сигнал.")
+            elif hit == "tp":
+                win = risk_usd * abs(tp - pos["entry"]) / abs(pos["entry"] - pos["stop"])
+                send(f"✅ ТЕЙК {sym}: цена дошла до {fp(tp)}, результат ≈ +{win:.3g}$. "
+                     "Позиция закрыта, убери стоп-ордер, жду новый сигнал.")
+            elif t60 != pd:
+                pl = (c / pos["entry"] - 1) * 100 * pd
+                send(f"⚪ ВЫХОД {sym}: 1ч тренд развернулся — закрывай {'лонг' if pd == 1 else 'шорт'} "
+                     f"и убери {orders}.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча).")
+            if hit or t60 != pd:
                 del state["pos"][sym]; save_state(state)
         elif d:
-            send(msg_entry(cfg, sym, d, c, out[15][1], out))
-            state["pos"][sym] = {"dir": d, "entry": c, "stop": out[15][1], "time": T}; save_state(state)
+            stop = out[cfg["stop_tf"]][1]; tp = take(cfg, c, stop)
+            send(msg_entry(cfg, sym, d, c, stop, out))
+            state["pos"][sym] = {"dir": d, "entry": c, "stop": stop, "time": T}
+            if tp: state["pos"][sym]["tp"] = tp
+            save_state(state)
         time.sleep(0.15)
     return fails
 

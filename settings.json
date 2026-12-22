@@ -308,5 +308,7 @@
  ],
  "ma_filter": true,
  "ma_period": 125,
- "ma_slope_bars": 30
+ "ma_slope_bars": 30,
+ "stop_tf": 30,
+ "take_rr": 2
 }

@@ -133,12 +133,15 @@ def send(cfg, text):
     return False
 
 
-def short_entry(cfg, sym, d, c, l15, out):
+def short_entry(cfg, sym, d, c, stop, out):
     """Одна строка на монету; расчёт позиции тот же, что в bot.msg_entry."""
-    stop_pct = abs(c - l15) / c * 100
+    stop_pct = abs(c - stop) / c * 100
+    tp = bot.take(cfg, c, stop)
     pos_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100 / (stop_pct / 100)
-    return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(l15)} "
-            f"({stop_pct:.1f}%), позиция {pos_usd:.0f}$"
+    return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
+            f"({stop_pct:.1f}%)"
+            + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%)" if tp else "")
+            + f", позиция {pos_usd:.0f}$"
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else ""))
 
@@ -212,7 +215,7 @@ def main():
             found = []
             fails = bot.cycle({**cfg, "coins": watch}, state, found.append)
             title = (f"Итог проверки {stamp(now)}: сигналов {len(found)}, риск на сделку {cfg['risk_percent']}%. "
-                     "Стоп ставь ордером на бирже; выход по развороту 1ч я напишу."
+                     "Стоп и тейк ставь ордерами на бирже; выход по развороту 1ч я напишу."
                      if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
             for part in pack(title, found): send(cfg, part)
             sync()
