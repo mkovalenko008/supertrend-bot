@@ -133,6 +133,71 @@ def send(cfg, text):
     return False
 
 
+REPORT_HOUR = 10        # ежедневный отчёт по открытым сделкам (время Бангкока, UTC+7)
+MIN_RR = 1.5            # «ещё можно зайти», пока до тейка хотя бы в 1.5 раза дальше, чем до стопа
+
+
+def eta(stop_pct):
+    """Сколько обычно шло до тейка (средняя половина случаев): бэктест 90 дней, стоп 30м, тейк 1:2."""
+    return "3–10 дн" if stop_pct < 6 else "6–13 дн" if stop_pct < 9 else "6–14 дн"
+
+
+def report(cfg, pos, prices, now):
+    """(заголовок, строки): куда ещё можно зайти, где поздно и старые сделки без тейка."""
+    ready, late, old = [], [], []
+    for sym, p in pos.items():
+        c = prices.get(sym + "USDT")
+        if not c: continue
+        d, side = p["dir"], "🔴 ШОРТ" if p["dir"] == -1 else "🟢 ЛОНГ"
+        age = (now * 1000 - p["time"]) / 86400000
+        new = " 🆕" if age < 1 else ""
+        move = (c / p["entry"] - 1) * 100 * d
+        tp = p.get("tp")
+        if not tp:
+            old.append((move, f"{sym} {move:+.1f}%")); continue
+        risk, reward = (c - p["stop"]) * d, (tp - c) * d
+        head = f"{side} {sym}{new}: сейчас {bot.fp(c)} (бот вошёл {bot.fp(p['entry'])}, {move:+.1f}%)"
+        if risk <= 0 or reward <= 0:
+            late.append((0, f"{head} — уже у {'стопа' if risk <= 0 else 'тейка'}, жду проверку")); continue
+        rr = reward / risk
+        line = (f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), тейк {bot.fp(tp)} "
+                f"({reward / c * 100:.1f}%), 1:{rr:.1f}, открыта {age:.1f} дн")
+        if rr >= MIN_RR:
+            ready.append((rr, line + f", до тейка обычно {eta(abs(p['stop'] / p['entry'] - 1) * 100)}"))
+        else:
+            late.append((rr, line))
+    lines = [f"\n✅ МОЖНО ЗАЙТИ ({len(ready)}):"] + [x for _, x in sorted(ready, reverse=True)]
+    lines += [f"\n⛔ ПОЗДНО, движение ушло ({len(late)}):"] + [x for _, x in sorted(late)]
+    if old:
+        lines += [f"\nСтарые сделки без тейка ({len(old)}), по новым правилам не вход; от входа бота:",
+                  *(", ".join(x for _, x in sorted(old, reverse=True)[i:i + 8]) for i in range(0, len(old), 8))]
+    title = (f"📋 Отчёт {stamp(now)} (UTC+7). Открытых: {len(pos)}. 🆕 = за последние сутки.\n"
+             "Время до тейка — по истории; до тейка доходит около половины сделок.")
+    return title, lines
+
+
+def pack_report(title, lines, limit=3900):
+    """Как pack, но сохраняет пустые строки между разделами."""
+    parts, cur = [], title
+    for line in lines:
+        if len(cur) + len(line) + 1 > limit:
+            parts.append(cur); cur = line.lstrip("\n")
+        else:
+            cur += "\n" + line
+    return parts + [cur]
+
+
+def daily_report(cfg, state, now):
+    day = time.strftime("%Y-%m-%d", time.gmtime(now + TZ))
+    if state.get("report") == day or time.gmtime(now - 90 + TZ).tm_hour < REPORT_HOUR: return
+    try:
+        prices = {x["symbol"]: float(x["lastPr"]) for x in api("tickers") if x.get("lastPr")}
+    except Exception as e:
+        print("Отчёт: нет цен:", type(e).__name__); return
+    for part in pack_report(*report(cfg, state["pos"], prices, now)): send(cfg, part)
+    state["report"] = day; bot.save_state(state); sync()
+
+
 def short_entry(cfg, sym, d, c, stop, out):
     """Одна строка на монету; расчёт позиции тот же, что в bot.msg_entry."""
     stop_pct = abs(c - stop) / c * 100
@@ -141,6 +206,7 @@ def short_entry(cfg, sym, d, c, stop, out):
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
             f"({stop_pct:.1f}%, ≈-{pos_usd * stop_pct / 100:.2f}$)"
             + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%, ≈+{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$)" if tp else "")
+            + (f", до тейка обычно {eta(stop_pct)}" if tp else "")
             + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else ""))
@@ -222,6 +288,7 @@ def main():
                   f"позиций {len(state['pos'])}", flush=True)
             if fails >= len(watch) // 2:
                 send(cfg, "⚠️ Бот не смог получить данные с Bitget по большинству монет.")
+        daily_report(cfg, state, time.time())
         time.sleep(20)
     save_cache()
 
