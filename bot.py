@@ -26,8 +26,8 @@ STATE_PATH = os.path.join(HERE, "state.json")
 DEFAULT = {
     "telegram_token": "",
     "telegram_chat_id": "",
-    "deposit_usd": 1000,
-    "risk_percent": 0.5,
+    "margin_usd": 5,        # маржа на каждую сделку
+    "leverage": 5,          # одно плечо на все сделки; позиция = margin_usd * leverage
     "btc_filter": False,
     "max_dist_5m_percent": 2.0,
     "max_dist_1h_percent": 20.0,
@@ -196,10 +196,9 @@ def take(cfg, c, stop):
     return c + (c - stop) * cfg["take_rr"] if cfg["take_rr"] else None
 
 
-def max_lev(c, stop):
-    """Наибольшее плечо (изолированная маржа), при котором ликвидация ≈ в 1.5 раза дальше стопа.
-    2% — запас на поддерживающую маржу биржи; выше x10 не советуем."""
-    return max(1, min(10, int(1 / (1.5 * abs(c - stop) / c + 0.02))))
+def liq_warn(cfg, stop_pct):
+    """Ликвидация ≈ в 100/плечо % от входа минус поддерживающая маржа (берём запас 3%)."""
+    return "⚠️ Стоп близко к ликвидации — пропусти сделку\n" if stop_pct > 100 / cfg["leverage"] - 3 else ""
 
 
 def msg_entry(cfg, sym, d, c, stop, out):
@@ -207,9 +206,7 @@ def msg_entry(cfg, sym, d, c, stop, out):
     tp = take(cfg, c, stop)
     tp_txt = (f"Тейк: {fp(tp)}  (1:{cfg['take_rr']:g}, {stop_pct * cfg['take_rr']:.1f}%) — поставь тейк-ордер\n"
               if tp else "")
-    risk_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100
-    pos_usd = risk_usd / (stop_pct / 100)
-    pos_txt = f"{pos_usd:,.0f}".replace(",", " ")
+    pos_usd = cfg["margin_usd"] * cfg["leverage"]
     side = "ЛОНГ" if d == 1 else "ШОРТ"
     ma_txt = (f"MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, "
               f"наклон {'вверх' if d == 1 else 'вниз'}\n") if cfg["ma_filter"] else ""
@@ -217,9 +214,10 @@ def msg_entry(cfg, sym, d, c, stop, out):
             f"Вход ~ {fp(c)} (закрытие 5м)\n"
             f"Стоп: {fp(stop)}  (за {NAMES[cfg['stop_tf']]} линией, {stop_pct:.1f}%) — поставь стоп-ордер\n"
             f"{tp_txt}"
-            f"Плечо: не выше x{max_lev(c, stop)}, маржа изолированная\n"
-            f"Позиция: {pos_txt}$ ({pos_usd / cfg['deposit_usd'] * 100:.1f}% депозита), "
-            f"риск {cfg['risk_percent']}% = {risk_usd:.1f}$\n"
+            f"Позиция: {pos_usd:g}$ (маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, изолированная)\n"
+            f"По стопу ≈ -{pos_usd * stop_pct / 100:.2f}$"
+            + (f", по тейку ≈ +{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$" if tp else "") + "\n"
+            + liq_warn(cfg, stop_pct) +
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
             f"{ma_txt}"
             f"Если раньше стопа{' и тейка' if tp else ''} развернётся 1ч тренд — напишу закрывать.")
@@ -259,25 +257,27 @@ def cycle(cfg, state, send, dry=False):
                 # в одной свече и стоп, и тейк — считаем стопом
                 if (pd == 1 and l_ <= pos["stop"]) or (pd == -1 and h_ >= pos["stop"]): hit = "stop"; break
                 if tp and ((pd == 1 and h_ >= tp) or (pd == -1 and l_ <= tp)): hit = "tp"; break
-            risk_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100
+            usd = pos.get("usd")                    # у старых позиций размер другой, сумму не считаем
+            def money(price):
+                v = usd * (price / pos["entry"] - 1) * pd if usd else None
+                return f", результат ≈ {v:+.2f}$" if usd else ""
             orders = "стоп- и тейк-ордера" if tp else "стоп-ордер"
             if hit == "stop":
-                send(f"❌ СТОП {sym}: цена дошла до {fp(pos['stop'])}, результат ≈ -{risk_usd:g}$. "
+                send(f"❌ СТОП {sym}: цена дошла до {fp(pos['stop'])}, это {(pos['stop'] / pos['entry'] - 1) * 100 * pd:+.1f}%{money(pos['stop'])}. "
                      f"Позиция закрыта{', убери тейк-ордер' if tp else ''}, жду новый сигнал.")
             elif hit == "tp":
-                win = risk_usd * abs(tp - pos["entry"]) / abs(pos["entry"] - pos["stop"])
-                send(f"✅ ТЕЙК {sym}: цена дошла до {fp(tp)}, результат ≈ +{win:.3g}$. "
+                send(f"✅ ТЕЙК {sym}: цена дошла до {fp(tp)}, это {(tp / pos['entry'] - 1) * 100 * pd:+.1f}%{money(tp)}. "
                      "Позиция закрыта, убери стоп-ордер, жду новый сигнал.")
             elif t60 != pd:
                 pl = (c / pos["entry"] - 1) * 100 * pd
                 send(f"⚪ ВЫХОД {sym}: 1ч тренд развернулся — закрывай {'лонг' if pd == 1 else 'шорт'} "
-                     f"и убери {orders}.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча).")
+                     f"и убери {orders}.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча{money(c)}).")
             if hit or t60 != pd:
                 del state["pos"][sym]; save_state(state)
         elif d:
             stop = out[cfg["stop_tf"]][1]; tp = take(cfg, c, stop)
             send(msg_entry(cfg, sym, d, c, stop, out))
-            state["pos"][sym] = {"dir": d, "entry": c, "stop": stop, "time": T}
+            state["pos"][sym] = {"dir": d, "entry": c, "stop": stop, "time": T, "usd": cfg["margin_usd"] * cfg["leverage"]}
             if tp: state["pos"][sym]["tp"] = tp
             save_state(state)
         time.sleep(0.15)
@@ -304,8 +304,8 @@ def main():
     if "--test" in args:
         send("✅ Тест: бот на связи."); return
     state = load_state()
-    send(f"✅ Бот запущен. Слежу за {len(cfg['coins'])} монетами, депозит {cfg['deposit_usd']}$, "
-         f"риск {cfg['risk_percent']}%, фильтр BTC {'вкл' if cfg['btc_filter'] else 'выкл'}.")
+    send(f"✅ Бот запущен. Слежу за {len(cfg['coins'])} монетами, маржа {cfg['margin_usd']:g}$ с плечом x{cfg['leverage']:g}, "
+         f"фильтр BTC {'вкл' if cfg['btc_filter'] else 'выкл'}.")
     last = None; bad = 0; alerted = False
     while True:
         now = time.time(); bar = int(now) // 300

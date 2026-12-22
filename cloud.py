@@ -137,11 +137,11 @@ def short_entry(cfg, sym, d, c, stop, out):
     """Одна строка на монету; расчёт позиции тот же, что в bot.msg_entry."""
     stop_pct = abs(c - stop) / c * 100
     tp = bot.take(cfg, c, stop)
-    pos_usd = cfg["deposit_usd"] * cfg["risk_percent"] / 100 / (stop_pct / 100)
+    pos_usd = cfg["margin_usd"] * cfg["leverage"]
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
-            f"({stop_pct:.1f}%)"
-            + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%)" if tp else "")
-            + f", позиция {pos_usd:.0f}$, плечо до x{bot.max_lev(c, stop)}"
+            f"({stop_pct:.1f}%, ≈-{pos_usd * stop_pct / 100:.2f}$)"
+            + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%, ≈+{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$)" if tp else "")
+            + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else ""))
 
@@ -198,8 +198,7 @@ def main():
         sys.exit(0 if send(cfg, "✅ Тест: бот на связи (GitHub).") else 1)
     state = bot.load_state()
     if not state.get("started"):
-        send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, депозит {cfg['deposit_usd']}$, "
-                  f"риск {cfg['risk_percent']}%.")
+        send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}.")
         state["started"] = True; bot.save_state(state); sync()
     load_cache()
     end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
@@ -214,7 +213,7 @@ def main():
             prefetch(watch)
             found = []
             fails = bot.cycle({**cfg, "coins": watch}, state, found.append)
-            title = (f"Итог проверки {stamp(now)}: сигналов {len(found)}, риск на сделку {cfg['risk_percent']}%. "
+            title = (f"Итог проверки {stamp(now)}: сигналов {len(found)}, на каждую маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, позиция {cfg['margin_usd'] * cfg['leverage']:g}$. "
                      "Стоп и тейк ставь ордерами на бирже; выход по развороту 1ч я напишу."
                      if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
             for part in pack(title, found): send(cfg, part)

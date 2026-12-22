@@ -11,7 +11,7 @@
 |---|---|
 | Логи | вкладка Actions → bot |
 | Открытые позиции | `state.json` |
-| Депозит, риск, монеты | `settings.json` |
+| Маржа, плечо, монеты | `settings.json` |
 | Токен и ID чата | GitHub Secrets (`python3 setup_secrets.py`) |
 
 Остановить:
