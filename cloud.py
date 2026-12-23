@@ -134,45 +134,30 @@ def send(cfg, text):
 
 
 REPORT_HOUR = 10        # ежедневный отчёт по открытым сделкам (время Бангкока, UTC+7)
-MIN_RR = 1.5            # «ещё можно зайти», пока до тейка хотя бы в 1.5 раза дальше, чем до стопа
-
-
-def eta(stop_pct):
-    """Сколько обычно шло до тейка (средняя половина случаев): бэктест 90 дней, стоп 30м, тейк 1:2."""
-    return "3–10 дн" if stop_pct < 6 else "6–13 дн" if stop_pct < 9 else "6–14 дн"
+LATE = 0.25             # «поздно», если цена уже прошла в плюс больше четверти расстояния до стопа
 
 
 def report(cfg, pos, prices, now):
-    """(заголовок, строки): куда ещё можно зайти, где поздно и старые сделки без тейка."""
-    ready, late, old = [], [], []
+    """(заголовок, строки): куда по открытым сделкам ещё можно зайти и где поздно."""
+    ready, late = [], []
     for sym, p in pos.items():
         c = prices.get(sym + "USDT")
         if not c: continue
         d, side = p["dir"], "🔴 ШОРТ" if p["dir"] == -1 else "🟢 ЛОНГ"
         age = (now * 1000 - p["time"]) / 86400000
-        new = " 🆕" if age < 1 else ""
         move = (c / p["entry"] - 1) * 100 * d
-        tp = p.get("tp")
-        if not tp:
-            old.append((move, f"{sym} {move:+.1f}%")); continue
-        risk, reward = (c - p["stop"]) * d, (tp - c) * d
-        head = f"{side} {sym}{new}: сейчас {bot.fp(c)} (бот вошёл {bot.fp(p['entry'])}, {move:+.1f}%)"
-        if risk <= 0 or reward <= 0:
-            late.append((0, f"{head} — уже у {'стопа' if risk <= 0 else 'тейка'}, жду проверку")); continue
-        rr = reward / risk
-        line = (f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), тейк {bot.fp(tp)} "
-                f"({reward / c * 100:.1f}%), 1:{rr:.1f}, открыта {age:.1f} дн")
-        if rr >= MIN_RR:
-            ready.append((rr, line + f", до тейка обычно {eta(abs(p['stop'] / p['entry'] - 1) * 100)}"))
-        else:
-            late.append((rr, line))
-    lines = [f"\n✅ МОЖНО ЗАЙТИ ({len(ready)}):"] + [x for _, x in sorted(ready, reverse=True)]
+        head = (f"{side} {sym}{' 🆕' if age < 1 else ''}: сейчас {bot.fp(c)} (бот вошёл {bot.fp(p['entry'])}, "
+                f"{move:+.1f}%)")
+        risk = (c - p["stop"]) * d
+        if risk <= 0:
+            late.append((move, f"{head} — уже у стопа, жду проверку")); continue
+        line = f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), открыта {age:.1f} дн"
+        ok = (c - p["entry"]) * d <= LATE * abs(p["entry"] - p["stop"])
+        (ready if ok else late).append((move, line))
+    lines = [f"\n✅ МОЖНО ЗАЙТИ ({len(ready)}):"] + [x for _, x in sorted(ready)]
     lines += [f"\n⛔ ПОЗДНО, движение ушло ({len(late)}):"] + [x for _, x in sorted(late)]
-    if old:
-        lines += [f"\nСтарые сделки без тейка ({len(old)}), по новым правилам не вход; от входа бота:",
-                  *(", ".join(x for _, x in sorted(old, reverse=True)[i:i + 8]) for i in range(0, len(old), 8))]
-    title = (f"📋 Отчёт {stamp(now)} (UTC+7). Открытых: {len(pos)}. 🆕 = за последние сутки.\n"
-             "Время до тейка — по истории; до тейка доходит около половины сделок.")
+    title = (f"📋 Отчёт {stamp(now)} (UTC+7). Открытых: {len(pos)} из лимита {cfg['max_open']}. "
+             "🆕 = за последние сутки.")
     return title, lines
 
 
@@ -206,7 +191,6 @@ def short_entry(cfg, sym, d, c, stop, out):
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
             f"({stop_pct:.1f}%, ≈-{pos_usd * stop_pct / 100:.2f}$)"
             + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%, ≈+{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$)" if tp else "")
-            + (f", до тейка обычно {eta(stop_pct)}" if tp else "")
             + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else ""))
@@ -279,8 +263,8 @@ def main():
             prefetch(watch)
             found = []
             fails = bot.cycle({**cfg, "coins": watch}, state, found.append)
-            title = (f"Итог проверки {stamp(now)}: сигналов {len(found)}, на каждую маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, позиция {cfg['margin_usd'] * cfg['leverage']:g}$. "
-                     "Стоп и тейк ставь ордерами на бирже; выход по развороту 1ч я напишу."
+            title = (f"Итог проверки {stamp(now)}: сообщений {len(found)}, на каждую маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, позиция {cfg['margin_usd'] * cfg['leverage']:g}$. "
+                     "Стоп ставь ордером на бирже; выход по развороту 1ч я напишу."
                      if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
             for part in pack(title, found): send(cfg, part)
             sync()

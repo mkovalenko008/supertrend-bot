@@ -6,9 +6,11 @@
   ВХОД   : 5м, 15м, 30м и 1ч тренды в одну сторону + 4ч тренд туда же (ATR 150, множитель 12);
            цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
            Необязательно: фильтр BTC 4ч (btc_filter в config.json).
-  СТОП   : за 30-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
-  ТЕЙК   : 1:2 от расстояния до стопа (take_rr; 0 — без тейка).
-  ВЫХОД  : по стопу, тейку или когда 1-часовой тренд разворачивается. Потом можно входить снова.
+  СТОП   : за 15-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
+  ТЕЙК   : нет (take_rr: 0; число > 0 включает тейк 1:N).
+  ВЫХОД  : по стопу или когда 1-часовой тренд разворачивается. Потом можно входить снова.
+  ЛИМИТ  : не больше max_open открытых позиций; лишние сигналы только называются одной строкой.
+  СТАРТ  : при пустом state.json текущие сигналы запоминаются без сообщений.
 
 Запуск:
   python3 bot.py          работает и присылает сигналы в Telegram
@@ -34,8 +36,9 @@ DEFAULT = {
     "ma_filter": True,
     "ma_period": 125,
     "ma_slope_bars": 30,
-    "stop_tf": 30,
-    "take_rr": 2,
+    "stop_tf": 15,
+    "take_rr": 0,
+    "max_open": 6,
     "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
               "TRUMP WLD XRP ZEC").split(),
 }
@@ -229,6 +232,9 @@ def cycle(cfg, state, send, dry=False):
         try: btc = btc_dir()
         except Exception as e: print("BTC filter error:", e)
     fails = 0
+    seen = state.setdefault("seen", {})     # сигналы, учтённые без позиции (старт, лимит)
+    first = not state.get("primed") and not state["pos"]
+    new = []                                # новые входы — после всех выходов, чтобы слоты освободились
     for sym in cfg["coins"]:
         s = sym + "USDT"
         try:
@@ -250,7 +256,8 @@ def cycle(cfg, state, send, dry=False):
                   f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}")
             time.sleep(0.1); continue
         if pos:
-            pd, tp = pos["dir"], pos.get("tp")      # у позиций, открытых до тейка, поля tp нет
+            pd = pos["dir"]
+            tp = pos.get("tp") if cfg["take_rr"] else None     # тейк выключен — не следим и не пишем
             hit = None
             for ts, (o_, h_, l_, c_) in b5:
                 if ts <= pos["time"]: continue
@@ -274,13 +281,35 @@ def cycle(cfg, state, send, dry=False):
                      f"и убери {orders}.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча{money(c)}).")
             if hit or t60 != pd:
                 del state["pos"][sym]; save_state(state)
-        elif d:
-            stop = out[cfg["stop_tf"]][1]; tp = take(cfg, c, stop)
-            send(msg_entry(cfg, sym, d, c, stop, out))
-            state["pos"][sym] = {"dir": d, "entry": c, "stop": stop, "time": T, "usd": cfg["margin_usd"] * cfg["leverage"]}
-            if tp: state["pos"][sym]["tp"] = tp
-            save_state(state)
+        else:
+            old = seen.get(sym)
+            if old:                          # учтённый сигнал «живёт», пока не стоп и не разворот 1ч
+                od = old["dir"]
+                stopped = any(ts > old["time"] and ((od == 1 and l_ <= old["stop"]) or (od == -1 and h_ >= old["stop"]))
+                              for ts, (o_, h_, l_, c_) in b5)
+                if stopped or t60 != od:
+                    del seen[sym]; old = None; save_state(state)
+            if d and not old:
+                new.append((sym, d, c, out, T))
         time.sleep(0.15)
+    skipped = []
+    for sym, d, c, out, T in new:
+        stop = out[cfg["stop_tf"]][1]
+        rec = {"dir": d, "entry": c, "stop": stop, "time": T}
+        if first or len(state["pos"]) >= cfg["max_open"]:
+            seen[sym] = rec
+            if not first: skipped.append(sym)
+        else:
+            tp = take(cfg, c, stop)
+            send(msg_entry(cfg, sym, d, c, stop, out))
+            rec["usd"] = cfg["margin_usd"] * cfg["leverage"]
+            if tp: rec["tp"] = tp
+            state["pos"][sym] = rec
+        save_state(state)
+    if skipped:
+        send(f"лимит {cfg['max_open']} позиций достигнут, пропускаю: {', '.join(skipped)}")
+    if not dry and fails < len(cfg["coins"]) / 2:
+        state["primed"] = True; save_state(state)
     return fails
 
 

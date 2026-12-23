@@ -307,8 +307,9 @@
  "ma_filter": true,
  "ma_period": 125,
  "ma_slope_bars": 30,
- "stop_tf": 30,
- "take_rr": 2,
+ "stop_tf": 15,
+ "take_rr": 0,
  "margin_usd": 5,
- "leverage": 5
+ "leverage": 5,
+ "max_open": 6
 }
