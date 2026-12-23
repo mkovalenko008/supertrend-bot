@@ -139,7 +139,7 @@ LATE = 0.25             # «поздно», если цена уже прошл�
 
 def report(cfg, pos, prices, now):
     """(заголовок, строки): куда по открытым сделкам ещё можно зайти и где поздно."""
-    ready, late = [], []
+    ready, late, paused = [], [], []
     for sym, p in pos.items():
         c = prices.get(sym + "USDT")
         if not c: continue
@@ -153,9 +153,11 @@ def report(cfg, pos, prices, now):
             late.append((move, f"{head} — уже у стопа, жду проверку")); continue
         line = f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), открыта {age:.1f} дн"
         ok = (c - p["entry"]) * d <= LATE * abs(p["entry"] - p["stop"])
-        (ready if ok else late).append((move, line))
+        (late if not ok else paused if bot.short_blocked(cfg, d) else ready).append((move, line))
     lines = [f"\n✅ МОЖНО ЗАЙТИ ({len(ready)}):"] + [x for _, x in sorted(ready)]
     lines += [f"\n⛔ ПОЗДНО, движение ушло ({len(late)}):"] + [x for _, x in sorted(late)]
+    if paused:
+        lines += [f"\n⏸ ШОРТЫ НЕ БРАТЬ, {bot.btc24_txt()} ({len(paused)}):"] + [x for _, x in sorted(paused)]
     title = (f"📋 Отчёт {stamp(now)} (UTC+7). Открытых: {len(pos)} из лимита {cfg['max_open']}. "
              "🆕 = за последние сутки.")
     return title, lines
@@ -179,6 +181,7 @@ def daily_report(cfg, state, now):
         prices = {x["symbol"]: float(x["lastPr"]) for x in api("tickers") if x.get("lastPr")}
     except Exception as e:
         print("Отчёт: нет цен:", type(e).__name__); return
+    FRESH.pop(("BTCUSDT", 5), None); bot.btc_ret24()     # свежие свечи, не с прошлой проверки
     for part in pack_report(*report(cfg, state["pos"], prices, now)): send(cfg, part)
     state["report"] = day; bot.save_state(state); sync()
 
