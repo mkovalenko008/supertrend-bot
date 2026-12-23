@@ -11,7 +11,7 @@ CACHE_PATH = os.path.join(HERE, "cache.json.gz")
 API = "https://api.bitget.com/api/v2/mix/market/"
 GRAN = {5: "5m", 15: "15m", 30: "30m", 60: "1H", 240: "4H"}
 CACHE, FRESH = {}, {}
-PERIOD = 7200                                    # проверка раз в 2 часа
+BUSY_HOURS = range(20, 24)                       # американская сессия: раз в час, остальное время раз в 2 часа
 TZ = 7 * 3600                                    # время в сообщениях и границы периодов: UTC+7
 _lock, _next = threading.Lock(), [0.0]
 
@@ -216,7 +216,9 @@ def pack(title, lines, limit=3900):
 
 
 def slot(t):
-    return int(t + TZ) // PERIOD
+    """Номер часа, с которого начался текущий период: проверка идёт, когда он меняется."""
+    h = int(t + TZ) // 3600
+    return h if h % 24 in BUSY_HOURS else h - h % 2
 
 
 def stamp(t):
