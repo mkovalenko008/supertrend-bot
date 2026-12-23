@@ -193,7 +193,8 @@ def short_entry(cfg, sym, d, c, stop, out):
             + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%, ≈+{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$)" if tp else "")
             + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
-               if cfg["ma_filter"] else ""))
+               if cfg["ma_filter"] else "")
+            + f"; {bot.btc24_txt()}")
 
 
 bot.msg_entry = short_entry
@@ -292,6 +293,7 @@ def bitget_tt_updated():
 
 
 bot.has_contract = bitget_has_contract
+bot.log = lambda text: print(redact(text))
 bot.tt_updated = bitget_tt_updated
 
 

@@ -7,6 +7,7 @@
            цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
            Необязательно: фильтр BTC 4ч (btc_filter в config.json).
   СТОП   : за 15-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
+  ШОРТЫ  : не даются, пока BTC за 24ч в плюсе (btc_short_block). Лонгов это не касается.
   ТЕЙК   : нет (take_rr: 0; число > 0 включает тейк 1:N).
   ВЫХОД  : по стопу или когда 1-часовой тренд разворачивается. Потом можно входить снова.
   ЛИМИТ  : не больше max_open открытых позиций; лишние сигналы только называются одной строкой.
@@ -31,6 +32,7 @@ DEFAULT = {
     "margin_usd": 5,        # маржа на каждую сделку
     "leverage": 5,          # одно плечо на все сделки; позиция = margin_usd * leverage
     "btc_filter": False,
+    "btc_short_block": True,   # не давать шорты, пока BTC за 24ч растёт
     "max_dist_5m_percent": 2.0,
     "max_dist_1h_percent": 20.0,
     "ma_filter": True,
@@ -149,6 +151,36 @@ def btc_dir():
     return res[i][0]
 
 
+BTC24 = {"ret": None}      # изменение BTC за 24ч на последней проверке
+log = print                # cloud.py подменяет: лог там открытый
+
+
+def btc_ret24():
+    """close BTCUSDT на последней закрытой 5м свече / close 288 свечей назад - 1; None, если нет данных."""
+    try:
+        bars = kline("BTCUSDT", 5, 3)
+        if bars[-1][0] + 300000 > int(time.time() * 1000): bars = bars[:-1]
+        T, bar = bars[-1]
+        BTC24["ret"] = bar[3] / dict(bars)[T - 288 * 300000][3] - 1
+    except Exception as e:
+        log(f"BTC 24ч: нет данных ({type(e).__name__})")
+        BTC24["ret"] = None
+    return BTC24["ret"]
+
+
+def btc24_txt():
+    r = BTC24["ret"]
+    return "BTC 24ч: нет данных" if r is None else f"BTC 24ч: {r * 100:+.2f}%"
+
+
+def short_blocked(cfg, d):
+    return bool(cfg["btc_short_block"]) and d == -1 and (BTC24["ret"] or 0) > 0
+
+
+def skip_line(sym):
+    return f"пропуск: {sym} шорт, BTC за 24ч {BTC24['ret'] * 100:+.2f}%"
+
+
 def ma_ok(cfg, closes, d):
     """Фильтр боковика: цена по нужную сторону SMA и SMA наклонена туда же.
     closes — закрытия закрытых 5м свечей; если их мало, сделку пропускаем."""
@@ -225,6 +257,7 @@ def msg_entry(cfg, sym, d, c, stop, out):
             + liq_warn(cfg, stop_pct) +
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
             f"{ma_txt}"
+            f"{btc24_txt()}\n"
             f"Если раньше стопа{' и тейка' if tp else ''} развернётся 1ч тренд — напишу закрывать.")
 
 
@@ -287,6 +320,7 @@ def tt_step(cfg, state, send, now=None):
     if cfg["btc_filter"] and (win or fresh):
         try: btc = btc_dir()
         except Exception as e: print("BTC filter error:", e)
+    if win or fresh: btc_ret24()
     for ticker in sorted({x["ticker"] for x in fresh} | {w["ticker"] for w in win.values()}):
         sym = ticker + "USDT"
         if ticker in absent: continue
@@ -317,6 +351,7 @@ def tt_step(cfg, state, send, now=None):
             if now > w["until"]: continue
             d = signal(cfg, c, out, btc, [bar[1][3] for bar in b5])[0]
             if d != w["dir"] or ticker in state["pos"]: continue
+            if short_blocked(cfg, d): log("TT " + skip_line(ticker)); continue     # окно остаётся открытым
             stop = out[cfg["stop_tf"]][1]
             if len(state["pos"]) >= cfg["max_open"]:
                 send(f"лимит {cfg['max_open']} позиций достигнут, пропускаю: {ticker} (TT, уровень {w['level']:g})")
@@ -362,6 +397,8 @@ def cycle(cfg, state, send, dry=False):
     if cfg["btc_filter"]:
         try: btc = btc_dir()
         except Exception as e: print("BTC filter error:", e)
+    btc_ret24()
+    if dry: print(btc24_txt())
     fails = 0
     seen = state.setdefault("seen", {})     # сигналы, учтённые без позиции (старт, лимит)
     first = not state.get("primed") and not state["pos"]
@@ -384,7 +421,8 @@ def cycle(cfg, state, send, dry=False):
             ma = ("ок" if ma_ok(cfg, closes, out[5][0]) else "боковик") if cfg["ma_filter"] else "выкл"
             print(f"{sym:6} {arrows}  MA {ma:7}  до 5м линии {d5 if d5 is not None else float('nan'):5.1f}%  "
                   f"до 1ч линии {d60 if d60 is not None else float('nan'):5.1f}%  "
-                  f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}")
+                  f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}"
+                  f"{' (пропуск: BTC за 24ч в плюсе)' if short_blocked(cfg, d) else ''}")
             time.sleep(0.1); continue
         if pos:
             pd = pos["dir"]
@@ -421,7 +459,8 @@ def cycle(cfg, state, send, dry=False):
                 if stopped or t60 != od:
                     del seen[sym]; old = None; save_state(state)
             if d and not old and sym in cfg["coins"]:      # обычные входы только по своему списку
-                new.append((sym, d, c, out, T))
+                if short_blocked(cfg, d): log(skip_line(sym))   # в seen не пишем: сможет войти позже
+                else: new.append((sym, d, c, out, T))
         time.sleep(0.15)
     skipped = []
     for sym, d, c, out, T in new:
