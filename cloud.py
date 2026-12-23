@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Запуск bot.py на GitHub Actions. Правила стратегии целиком в bot.py, здесь только
 свечи (Bitget USDT-фьючерсы), доставка сообщений, сохранение state.json и цикл."""
-import bisect, calendar, re, gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import base64, bisect, calendar, re, gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import bot
@@ -114,7 +114,7 @@ def sync():
 
 
 def send(cfg, text):
-    print(datetime.now().strftime("%d.%m %H:%M"), text.replace("\n", " | "))
+    print(datetime.now().strftime("%d.%m %H:%M"), redact(text))
     url = f"https://api.telegram.org/bot{cfg['telegram_token']}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": cfg["telegram_chat_id"], "text": text}).encode()
     for k in range(6):
@@ -224,6 +224,62 @@ def watch_list(coins, state):
     return coins + [c for c in state["pos"] if c not in coins]
 
 
+ENC_PATH = os.path.join(HERE, "tt_levels.enc")
+_sealed = {}
+
+
+def crypt(data, decrypt=False):
+    """AES-256 через openssl, ключ из секрета TT_KEY. Тем же способом шифрует скрипт на Mac."""
+    cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000", "-md", "sha256", "-salt", "-pass", "env:TT_KEY"]
+    return subprocess.run(cmd + (["-d"] if decrypt else []), input=data, capture_output=True, check=True).stdout
+
+
+def tt_fetch():
+    """Свежий tt_levels.enc из репозитория -> tt_levels.csv (он в .gitignore)."""
+    if not os.environ.get("TT_KEY"): return
+    try:
+        if os.environ.get("GIT_SYNC") == "1":
+            subprocess.run(["git", "-C", HERE, "fetch", "-q", "origin", "main"], check=True, capture_output=True, timeout=60)
+            data = subprocess.run(["git", "-C", HERE, "show", "origin/main:tt_levels.enc"],
+                                  check=True, capture_output=True).stdout
+        else:
+            data = open(ENC_PATH, "rb").read()
+        text = crypt(data, decrypt=True)
+        if not os.path.exists(bot.TT_PATH) or open(bot.TT_PATH, "rb").read() != text:
+            with open(bot.TT_PATH, "wb") as f: f.write(text)
+    except Exception as e:
+        print("TT: файл уровней не получен:", type(e).__name__)
+
+
+def save_state_sealed(state):
+    """state.json лежит в открытом репозитории, поэтому раздел tt пишется зашифрованным."""
+    out = {k: v for k, v in state.items() if k != "tt"}
+    if state.get("tt") and os.environ.get("TT_KEY"):
+        raw = json.dumps(state["tt"], sort_keys=True).encode()
+        if _sealed.get("raw") != raw:
+            _sealed.update(raw=raw, enc=base64.b64encode(crypt(raw)).decode())
+        out["tt_enc"] = _sealed["enc"]
+    _save_state(out)
+
+
+def load_state_sealed():
+    state = _load_state()
+    enc = state.pop("tt_enc", None)
+    if enc and os.environ.get("TT_KEY"):
+        try: state["tt"] = json.loads(crypt(base64.b64decode(enc), decrypt=True))
+        except Exception as e: print("TT: состояние не расшифровано:", type(e).__name__)
+    return state
+
+
+_load_state = bot.load_state
+bot.load_state, bot.save_state = load_state_sealed, save_state_sealed
+
+
+def redact(text):
+    """Что печатать в открытый лог: без строк про уровни TT."""
+    return " | ".join("[TT]" if "TT" in x or "нет контракта" in x else x for x in text.split("\n"))
+
+
 def bitget_has_contract(sym):
     return any(x["symbol"] == sym and x.get("symbolStatus") == "normal" for x in api("contracts"))
 
@@ -241,6 +297,7 @@ bot.tt_updated = bitget_tt_updated
 
 def tt_pass(cfg, state):
     """Уровни TT проверяются каждые 5 минут, между большими проверками."""
+    tt_fetch()
     if not (bot.tt_load() or state.get("tt", {}).get("win")): return
     FRESH.clear()
     found = []
@@ -266,13 +323,16 @@ def main():
         print(f"Проверка {len(coins)} монет (Bitget), {datetime.now():%d.%m %H:%M} UTC")
         print("порядок: 5м 15м 30м 1ч 4ч")
         fails = bot.cycle(cfg, {"pos": {}}, print, dry=True)
-        FRESH.clear(); bot.tt_dry(cfg)
+        tt_fetch(); FRESH.clear()
+        if not os.environ.get("GITHUB_ACTIONS"): bot.tt_dry(cfg)     # в открытый лог уровни не печатаем
         print("Монет без данных:", fails)
         sys.exit(1 if fails > len(coins) // 10 else 0)
     if not (cfg["telegram_token"] and cfg["telegram_chat_id"]):
         print("Секреты TELEGRAM_TOKEN и TELEGRAM_CHAT_ID не заданы."); sys.exit(1)
     if mode == "test":
-        sys.exit(0 if send(cfg, "✅ Тест: бот на связи (GitHub).") else 1)
+        tt_fetch()
+        print("Уровней TT получено:", len(bot.tt_load()))
+        sys.exit(0 if send(cfg, f"✅ Тест: бот на связи (GitHub). Уровней от клуба получено: {len(bot.tt_load())}.") else 1)
     state = bot.load_state()
     if not state.get("started"):
         send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}.")
@@ -304,7 +364,7 @@ def main():
         if int(time.time()) // 300 != bar and time.time() % 300 >= 10:
             bar = int(time.time()) // 300
             try: tt_pass(cfg, state)
-            except Exception as e: print("TT ошибка:", type(e).__name__, e)
+            except Exception as e: print("TT ошибка:", type(e).__name__)
         daily_report(cfg, state, time.time())
         time.sleep(20)
     save_cache()

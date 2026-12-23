@@ -250,7 +250,7 @@ def tt_load():
                             levels.append({"key": f"{ticker}|{'LONG' if d == 1 else 'SHORT'}|{float(price):g}",
                                            "ticker": ticker, "dir": d, "level": float(price)})
                 except (KeyError, ValueError, AttributeError):
-                    print("tt_levels.csv: пропущена строка", row)
+                    print("tt_levels.csv: пропущена строка с ошибкой")
         _tt.update(mtime=mtime, levels=levels)
     return _tt["levels"]
 
@@ -297,7 +297,7 @@ def tt_step(cfg, state, send, now=None):
                 tt["contract"][ticker] = True
             r = tf_states(sym)
         except Exception as e:
-            print("TT", ticker, "ошибка:", e); continue
+            print("TT: ошибка данных:", type(e).__name__); continue
         if r is None: continue
         T, c, out, b5 = r
         for x in fresh:
