@@ -18,7 +18,7 @@
   python3 bot.py --test   отправит тестовое сообщение в Telegram
 Нужен только Python 3.8+, сторонние библиотеки не требуются.
 """
-import json, os, sys, time, bisect, urllib.request, urllib.parse
+import csv, json, os, sys, time, bisect, urllib.request, urllib.parse
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,6 +39,8 @@ DEFAULT = {
     "stop_tf": 15,
     "take_rr": 0,
     "max_open": 6,
+    "tt_window_hours": 48,
+    "tt_stale_days": 7,
     "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
               "TRUMP WLD XRP ZEC").split(),
 }
@@ -226,6 +228,135 @@ def msg_entry(cfg, sym, d, c, stop, out):
             f"Если раньше стопа{' и тейка' if tp else ''} развернётся 1ч тренд — напишу закрывать.")
 
 
+# ---------- Уровни TT CLUB (tt_levels.csv) с подтверждением стратегией ----------
+TT_PATH = os.path.join(HERE, "tt_levels.csv")
+_tt = {"mtime": None, "levels": []}
+
+
+def tt_load():
+    """Лимитки с reached=0. Файл перечитывается, только если изменился mtime."""
+    try: mtime = os.path.getmtime(TT_PATH)
+    except OSError: return []
+    if mtime != _tt["mtime"]:
+        levels = []
+        with open(TT_PATH, encoding="utf-8-sig") as f:
+            for row in csv.DictReader(line for line in f if not line.startswith("#")):
+                try:
+                    ticker = row["ticker"].strip().upper()
+                    d = {"LONG": 1, "SHORT": -1}[row["direction"].strip().upper()]
+                    for n in ("1", "2"):
+                        price = (row.get("limit" + n) or "").strip()
+                        if price and (row.get("reached" + n) or "").strip() != "1":
+                            levels.append({"key": f"{ticker}|{'LONG' if d == 1 else 'SHORT'}|{float(price):g}",
+                                           "ticker": ticker, "dir": d, "level": float(price)})
+                except (KeyError, ValueError, AttributeError):
+                    print("tt_levels.csv: пропущена строка", row)
+        _tt.update(mtime=mtime, levels=levels)
+    return _tt["levels"]
+
+
+def tt_updated():
+    return os.path.getmtime(TT_PATH)
+
+
+def has_contract(sym):
+    r = http("https://api.bybit.com/v5/market/instruments-info?category=linear&symbol=" + sym)
+    if r.get("retCode") not in (0, 10001): raise RuntimeError(r.get("retMsg"))
+    return any(x.get("status") == "Trading" for x in r.get("result", {}).get("list", []))
+
+
+def tt_name(w):
+    return f"{'LONG' if w['dir'] == 1 else 'SHORT'} {w['ticker']} {w['level']:g}"
+
+
+def tt_step(cfg, state, send, now=None):
+    """Касания лимиток, окна ожидания и входы по подтверждению. Вызывается на каждой 5м свече."""
+    now = now or time.time()
+    levels = tt_load()
+    tt = state.setdefault("tt", {})
+    done, win, checked = tt.setdefault("done", {}), tt.setdefault("win", {}), tt.setdefault("checked", {})
+    absent = tt.setdefault("no_contract", [])
+    changed = False
+    if os.path.exists(TT_PATH) and now - tt_updated() > cfg["tt_stale_days"] * 86400:
+        day = time.strftime("%Y-%m-%d", time.gmtime(now))
+        if tt.get("stale") != day:
+            send("уровни TT устарели"); tt["stale"] = day; changed = True
+    fresh = [x for x in levels if x["key"] not in done]
+    for x in fresh: checked.setdefault(x["key"], int(now * 1000))       # касания — только после первого чтения
+    btc = None
+    if cfg["btc_filter"] and (win or fresh):
+        try: btc = btc_dir()
+        except Exception as e: print("BTC filter error:", e)
+    for ticker in sorted({x["ticker"] for x in fresh} | {w["ticker"] for w in win.values()}):
+        sym = ticker + "USDT"
+        if ticker in absent: continue
+        try:
+            if not tt.setdefault("contract", {}).get(ticker):
+                if not has_contract(sym):
+                    send(f"нет контракта: {ticker}"); absent.append(ticker); changed = True; continue
+                tt["contract"][ticker] = True
+            r = tf_states(sym)
+        except Exception as e:
+            print("TT", ticker, "ошибка:", e); continue
+        if r is None: continue
+        T, c, out, b5 = r
+        for x in fresh:
+            if x["ticker"] != ticker or x["key"] in done: continue
+            for ts, (o_, h_, l_, c_) in b5:
+                if ts + 300000 <= checked[x["key"]]: continue           # свеча закрылась раньше прошлой проверки
+                if (x["dir"] == 1 and l_ <= x["level"]) or (x["dir"] == -1 and h_ >= x["level"]):
+                    touched = (ts + 300000) / 1000
+                    w = dict(x, touched=touched, until=touched + cfg["tt_window_hours"] * 3600)
+                    win[x["key"]] = w; done[x["key"]] = int(touched); changed = True
+                    until = time.strftime("%d.%m %H:%M", time.gmtime(w["until"] + 7 * 3600))
+                    send(f"TT: цена дошла до лимитки {tt_name(w)}. Жду подтверждения от стратегии до {until} (UTC+7)")
+                    break
+            checked[x["key"]] = T + 300000
+        for key, w in list(win.items()):
+            if w["ticker"] != ticker or key not in win: continue
+            if now > w["until"]: continue
+            d = signal(cfg, c, out, btc, [bar[1][3] for bar in b5])[0]
+            if d != w["dir"] or ticker in state["pos"]: continue
+            stop = out[cfg["stop_tf"]][1]
+            if len(state["pos"]) >= cfg["max_open"]:
+                send(f"лимит {cfg['max_open']} позиций достигнут, пропускаю: {ticker} (TT, уровень {w['level']:g})")
+                state.setdefault("seen", {})[ticker] = {"dir": d, "entry": c, "stop": stop, "time": T}
+            else:
+                tp = take(cfg, c, stop)
+                send(msg_entry(cfg, ticker, d, c, stop, out) + f"\nTT + стратегия: подтверждено, уровень {w['level']:g}")
+                rec = {"dir": d, "entry": c, "stop": stop, "time": T, "usd": cfg["margin_usd"] * cfg["leverage"]}
+                if tp: rec["tp"] = tp
+                state["pos"][ticker] = rec
+                state.get("seen", {}).pop(ticker, None)
+            for k2 in [k for k, v in win.items() if v["ticker"] == ticker and v["dir"] == d]: del win[k2]
+            changed = True
+    for key, w in list(win.items()):
+        if now > w["until"]:
+            send(f"TT: {w['ticker']} {'LONG' if w['dir'] == 1 else 'SHORT'} {w['level']:g}: подтверждения не было")
+            del win[key]; changed = True
+    save_state(state)
+    return changed
+
+
+def tt_dry(cfg):
+    levels = tt_load()
+    print(f"\nУровни TT с reached=0: {len(levels)}" if os.path.exists(TT_PATH) else "\ntt_levels.csv не найден")
+    cache = {}
+    for x in levels:
+        sym = x["ticker"] + "USDT"
+        try:
+            if x["ticker"] not in cache:
+                cache[x["ticker"]] = tf_states(sym) if has_contract(sym) else "нет контракта"
+            r = cache[x["ticker"]]
+            if not isinstance(r, tuple): print(f"{tt_name(x):28} {r or 'мало данных'}"); continue
+            T, c, out, b5 = r
+            d = signal(cfg, c, out, btc_dir() if cfg["btc_filter"] else None, [bar[1][3] for bar in b5])[0]
+            print(f"{tt_name(x):28} цена {fp(c)}, до уровня {(x['level'] / c - 1) * 100:+.1f}%, "
+                  f"сигнал в эту сторону: {'да' if d == x['dir'] else 'нет'}")
+        except Exception as e:
+            print(f"{tt_name(x):28} ошибка: {e}")
+
+
 def cycle(cfg, state, send, dry=False):
     btc = None
     if cfg["btc_filter"]:
@@ -235,7 +366,7 @@ def cycle(cfg, state, send, dry=False):
     seen = state.setdefault("seen", {})     # сигналы, учтённые без позиции (старт, лимит)
     first = not state.get("primed") and not state["pos"]
     new = []                                # новые входы — после всех выходов, чтобы слоты освободились
-    for sym in cfg["coins"]:
+    for sym in cfg["coins"] + [x for x in state["pos"] if x not in cfg["coins"]]:   # позиции TT вне списка тоже ведём
         s = sym + "USDT"
         try:
             r = tf_states(s)
@@ -289,7 +420,7 @@ def cycle(cfg, state, send, dry=False):
                               for ts, (o_, h_, l_, c_) in b5)
                 if stopped or t60 != od:
                     del seen[sym]; old = None; save_state(state)
-            if d and not old:
+            if d and not old and sym in cfg["coins"]:      # обычные входы только по своему списку
                 new.append((sym, d, c, out, T))
         time.sleep(0.15)
     skipped = []
@@ -320,7 +451,7 @@ def main():
     if dry:
         print(f"Проверка {len(cfg['coins'])} монет (Bybit), {datetime.now():%d.%m %H:%M}")
         print("порядок: 5м 15м 30м 1ч 4ч")
-        cycle(cfg, {"pos": {}}, print, dry=True); return
+        cycle(cfg, {"pos": {}}, print, dry=True); tt_dry(cfg); return
     if not cfg["telegram_token"]:
         print("Впиши telegram_token в config.json (получить у @BotFather)."); return
     if not ensure_chat(cfg): return
@@ -340,6 +471,7 @@ def main():
         now = time.time(); bar = int(now) // 300
         if bar != last and (now % 300 >= 10 or last is None):
             last = bar
+            tt_step(cfg, state, send)
             fails = cycle(cfg, state, send)
             bad = bad + 1 if fails >= len(cfg["coins"]) // 2 else 0
             if bad >= 3 and not alerted:

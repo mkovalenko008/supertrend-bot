@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Запуск bot.py на GitHub Actions. Правила стратегии целиком в bot.py, здесь только
 свечи (Bitget USDT-фьючерсы), доставка сообщений, сохранение state.json и цикл."""
-import bisect, gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
+import bisect, calendar, re, gzip, json, os, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import bot
@@ -224,6 +224,32 @@ def watch_list(coins, state):
     return coins + [c for c in state["pos"] if c not in coins]
 
 
+def bitget_has_contract(sym):
+    return any(x["symbol"] == sym and x.get("symbolStatus") == "normal" for x in api("contracts"))
+
+
+def bitget_tt_updated():
+    """В репозитории mtime = время скачивания, поэтому берём дату из первой строки файла."""
+    with open(bot.TT_PATH, encoding="utf-8-sig") as f:
+        m = re.search(r"\d{4}-\d{2}-\d{2}", f.readline())
+    return calendar.timegm(time.strptime(m.group(), "%Y-%m-%d")) if m else os.path.getmtime(bot.TT_PATH)
+
+
+bot.has_contract = bitget_has_contract
+bot.tt_updated = bitget_tt_updated
+
+
+def tt_pass(cfg, state):
+    """Уровни TT проверяются каждые 5 минут, между большими проверками."""
+    if not (bot.tt_load() or state.get("tt", {}).get("win")): return
+    FRESH.clear()
+    found = []
+    changed = bot.tt_step(cfg, state, found.append)
+    if found:
+        for part in pack(found[0].replace("\n", " "), found[1:]): send(cfg, part)
+    if changed: sync()
+
+
 def config():
     cfg = dict(bot.DEFAULT)
     cfg.update(json.load(open(os.path.join(HERE, "settings.json"), encoding="utf-8")))
@@ -240,6 +266,7 @@ def main():
         print(f"Проверка {len(coins)} монет (Bitget), {datetime.now():%d.%m %H:%M} UTC")
         print("порядок: 5м 15м 30м 1ч 4ч")
         fails = bot.cycle(cfg, {"pos": {}}, print, dry=True)
+        FRESH.clear(); bot.tt_dry(cfg)
         print("Монет без данных:", fails)
         sys.exit(1 if fails > len(coins) // 10 else 0)
     if not (cfg["telegram_token"] and cfg["telegram_chat_id"]):
@@ -252,6 +279,7 @@ def main():
         state["started"] = True; bot.save_state(state); sync()
     load_cache()
     end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
+    bar = None
     while time.time() < end:
         now = time.time()
         # +60 с: 5-минутная свеча на границе периода уже закрыта
@@ -260,9 +288,10 @@ def main():
             send(cfg, f"🔄 Проверка {stamp(now)} (UTC+7). Монет: {len(watch)}, "
                       f"открытых позиций: {len(state['pos'])}.")
             state["slot"] = slot(now - 60); bot.save_state(state); sync()
+            tt_pass(cfg, state)
             prefetch(watch)
             found = []
-            fails = bot.cycle({**cfg, "coins": watch}, state, found.append)
+            fails = bot.cycle(cfg, state, found.append)
             title = (f"Итог проверки {stamp(now)}: сообщений {len(found)}, на каждую маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, позиция {cfg['margin_usd'] * cfg['leverage']:g}$. "
                      "Стоп ставь ордером на бирже; выход по развороту 1ч я напишу."
                      if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
@@ -272,6 +301,10 @@ def main():
                   f"позиций {len(state['pos'])}", flush=True)
             if fails >= len(watch) // 2:
                 send(cfg, "⚠️ Бот не смог получить данные с Bitget по большинству монет.")
+        if int(time.time()) // 300 != bar and time.time() % 300 >= 10:
+            bar = int(time.time()) // 300
+            try: tt_pass(cfg, state)
+            except Exception as e: print("TT ошибка:", type(e).__name__, e)
         daily_report(cfg, state, time.time())
         time.sleep(20)
     save_cache()
