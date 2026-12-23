@@ -174,11 +174,28 @@ def pack_report(title, lines, limit=3900):
     return parts + [cur]
 
 
+def tickers():
+    return {x["symbol"]: float(x["lastPr"]) for x in api("tickers") if x.get("lastPr")}
+
+
+def open_summary(pos, prices):
+    """Открытые позиции: тикер и % цены в сторону сделки (без плеча), от лучшей к худшей."""
+    rows, none = [], []
+    for sym, p in pos.items():
+        c = prices.get(sym + "USDT")
+        side = "шорт" if p["dir"] == -1 else "лонг"
+        if c: rows.append(((c / p["entry"] - 1) * 100 * p["dir"], sym, side))
+        else: none.append(f"▫️ {sym} {side}: нет цены")
+    if not (rows or none): return []
+    return ["", "Открытые позиции (% без плеча):"] + [
+        f"{'🟢' if v >= 0 else '🔻'} {sym} {side} {v:+.1f}%" for v, sym, side in sorted(rows, reverse=True)] + none
+
+
 def daily_report(cfg, state, now):
     day = time.strftime("%Y-%m-%d", time.gmtime(now + TZ))
     if state.get("report") == day or time.gmtime(now - 90 + TZ).tm_hour < REPORT_HOUR: return
     try:
-        prices = {x["symbol"]: float(x["lastPr"]) for x in api("tickers") if x.get("lastPr")}
+        prices = tickers()
     except Exception as e:
         print("Отчёт: нет цен:", type(e).__name__); return
     FRESH.pop(("BTCUSDT", 5), None); bot.btc_ret24()     # свежие свечи, не с прошлой проверки
@@ -362,7 +379,10 @@ def main():
             title = (f"Итог проверки {stamp(now)}: сообщений {len(found)}, на каждую маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, позиция {cfg['margin_usd'] * cfg['leverage']:g}$. "
                      "Стоп ставь ордером на бирже; выход по развороту 1ч я напишу."
                      if found else f"Итог проверки {stamp(now)}: новых сигналов нет.")
-            for part in pack(title, found): send(cfg, part)
+            try: summary = open_summary(state["pos"], tickers())
+            except Exception as e:
+                print("Позиции: нет цен:", type(e).__name__); summary = []
+            for part in pack(title, found + summary): send(cfg, part)
             sync()
             print(f"{stamp(time.time())} цикл: {time.time() - now:.0f} с, без данных {fails}, "
                   f"позиций {len(state['pos'])}", flush=True)
