@@ -72,22 +72,7 @@
  "report": "2026-12-25",
  "seen": {},
  "primed": true,
- "quiet": [
-  "AKE",
-  "ARPA",
-  "AXIS",
-  "BABY",
-  "BGB",
-  "BLUR",
-  "CKB",
-  "IRYS",
-  "MAGMA",
-  "MEGA",
-  "MUBARAK",
-  "ORDI",
-  "RAY",
-  "RENDER"
- ],
+ "quiet": [],
  "universe": {
   "day": "2026-12-25",
   "coins": [
