@@ -312,5 +312,7 @@
  "take_rr": 0,
  "margin_usd": 5,
  "leverage": 5,
- "max_open": 6
+ "max_open": 6,
+ "max_coins": 150,
+ "exclude": ["AVGO","AMZN","META","PLTR","TSM","SQQQ","TQQQ","SNDK","MO","IREN","AAOI","LITE","MP","NET","BE","SPCX","TSLA","NBIS","MSTR","XAG","XAUT","PAXG","SAMSUNG","AMD","NVDA","GOOGL","AAPL","MSFT","COIN"]
 }

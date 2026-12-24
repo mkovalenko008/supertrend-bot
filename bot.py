@@ -11,6 +11,7 @@
   ТЕЙК   : нет (take_rr: 0; число > 0 включает тейк 1:N).
   ВЫХОД  : по стопу или когда 1-часовой тренд разворачивается. Потом можно входить снова.
   ЛИМИТ  : не больше max_open открытых позиций; лишние сигналы только называются одной строкой.
+  МОНЕТЫ : топ max_coins крипто-перпов USDT по обороту за 24ч, листинг старше 30 дней; список раз в сутки.
   СТАРТ  : при пустом state.json текущие сигналы запоминаются без сообщений.
 
 Запуск:
@@ -21,6 +22,7 @@
 """
 import csv, json, os, sys, time, bisect, urllib.request, urllib.parse
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CFG_PATH = os.path.join(HERE, "config.json")
@@ -43,6 +45,9 @@ DEFAULT = {
     "max_open": 6,
     "tt_window_hours": 48,
     "tt_stale_days": 7,
+    "max_coins": 150,
+    "exclude": ("AVGO AMZN META PLTR TSM SQQQ TQQQ SNDK MO IREN AAOI LITE MP NET BE SPCX TSLA NBIS MSTR "
+                "XAG XAUT PAXG SAMSUNG AMD NVDA GOOGL AAPL MSFT COIN").split(),
     "coins": ("ETH BTC SOL AAVE ADA DOGE EDEN ENA GRVT HYPE INIT LINK LTC MNT NEAR NOT O STRK SUI "
               "TRUMP WLD XRP ZEC").split(),
 }
@@ -113,8 +118,12 @@ def kline(sym, interval, pages=1):
     for _ in range(pages):
         q = {"category": "linear", "symbol": sym, "interval": str(interval), "limit": 1000}
         if end: q["end"] = end
-        r = http("https://api.bybit.com/v5/market/kline?" + urllib.parse.urlencode(q))
-        lst = r.get("result", {}).get("list", [])
+        for k in range(4):
+            r = http("https://api.bybit.com/v5/market/kline?" + urllib.parse.urlencode(q))
+            code, lst = r.get("retCode"), r.get("result", {}).get("list", [])
+            if code == 10001 or (code == 0 and (lst or end)): break    # пустая следующая страница = конец истории
+            time.sleep(1 + k)
+        if code not in (0, 10001): raise RuntimeError(f"Bybit: {r.get('retMsg')}")   # на обрезанной истории не считаем
         if not lst: break
         for x in lst: out[int(x[0])] = tuple(float(v) for v in x[1:5])
         end = int(lst[-1][0]) - 1
@@ -179,6 +188,51 @@ def short_blocked(cfg, d):
 
 def skip_line(sym):
     return f"пропуск: {sym} шорт, BTC за 24ч {BTC24['ret'] * 100:+.2f}%"
+
+
+MIN_AGE = 30 * 86400      # листинг старше 30 дней
+
+
+def fetch_universe(cfg):
+    """Топ max_coins крипто-перпов Bybit по обороту за 24ч. symbolType отсекает акции, ETF, сырьё и валюты."""
+    base = "https://api.bybit.com/v5/market/"
+    items, cursor = [], ""
+    while True:
+        r = http(base + "instruments-info?category=linear&limit=1000&cursor=" + cursor)
+        if r.get("retCode") != 0: raise RuntimeError(r.get("retMsg"))
+        items += r["result"]["list"]; cursor = r["result"].get("nextPageCursor")
+        if not cursor: break
+    turnover = {x["symbol"]: float(x.get("turnover24h") or 0)
+                for x in http(base + "tickers?category=linear")["result"]["list"]}
+    ok = [x["symbol"] for x in items
+          if x["quoteCoin"] == "USDT" and x["contractType"] == "LinearPerpetual" and x["status"] == "Trading"
+          and x.get("symbolType", "") in ("", "innovation")
+          and time.time() - int(x["launchTime"]) / 1000 > MIN_AGE
+          and x["symbol"][:-4] not in cfg["exclude"]]
+    ok.sort(key=lambda s: -turnover.get(s, 0))
+    return [s[:-4] for s in ok[:cfg["max_coins"]]]
+
+
+def refresh_coins(cfg, state, now=None, startup=False):
+    """Кладёт список монет в cfg["coins"]: собирает заново при запуске и раз в сутки (UTC+7).
+    Новые в списке монеты идут в state["quiet"]: их текущий сигнал только запоминается."""
+    day = time.strftime("%Y-%m-%d", time.gmtime((now or time.time()) + 7 * 3600))
+    old = state.get("universe")
+    if old and old["day"] == day and not startup:
+        cfg["coins"] = old["coins"]; return False
+    try:
+        coins = fetch_universe(cfg)
+        if len(coins) < cfg["max_coins"] // 2: raise RuntimeError("список слишком короткий")
+    except Exception as e:
+        log(f"Список монет не обновлён: {type(e).__name__}")
+        if old: cfg["coins"] = old["coins"]
+        return False
+    known = set(old["coins"]) if old and not startup else set()
+    state["quiet"] = sorted((set(state.get("quiet", [])) | (set(coins) - known)) & set(coins))
+    state["seen"] = {k: v for k, v in state.get("seen", {}).items() if k in coins}
+    state["universe"] = {"day": day, "coins": coins}
+    cfg["coins"] = coins
+    return True
 
 
 def ma_ok(cfg, closes, d):
@@ -403,13 +457,18 @@ def cycle(cfg, state, send, dry=False):
     seen = state.setdefault("seen", {})     # сигналы, учтённые без позиции (старт, лимит)
     first = not state.get("primed") and not state["pos"]
     new = []                                # новые входы — после всех выходов, чтобы слоты освободились
-    for sym in cfg["coins"] + [x for x in state["pos"] if x not in cfg["coins"]]:   # позиции TT вне списка тоже ведём
-        s = sym + "USDT"
-        try:
-            r = tf_states(s)
-        except Exception as e:
-            print(datetime.now().strftime("%H:%M"), s, "ошибка:", e); fails += 1; time.sleep(0.5); continue
-        if r is None:
+    quiet = set(state.get("quiet", []))     # монеты, чей текущий сигнал только запоминаем
+    syms = cfg["coins"] + [x for x in state["pos"] if x not in cfg["coins"]]   # позиции вне списка тоже ведём
+
+    def load(sym):
+        try: return tf_states(sym + "USDT")
+        except Exception: return None
+
+    with ThreadPoolExecutor(4) as ex: data = dict(zip(syms, ex.map(load, syms)))
+    count = {1: 0, -1: 0, "skip": 0}
+    for sym in syms:
+        r = data[sym]
+        if r is None:      # не загрузилась — молча пропускаем на этот цикл
             fails += 1; continue
         T, c, out, b5 = r
         t60, l60 = out[60]
@@ -417,13 +476,18 @@ def cycle(cfg, state, send, dry=False):
         closes = [x[1][3] for x in b5]
         d, d5, d60 = signal(cfg, c, out, btc, closes)
         if dry:
+            if d:
+                if short_blocked(cfg, d): count["skip"] += 1
+                else: count[d] += 1
             arrows = " ".join(("▲" if out[m][0] == 1 else "▼") for m, _ in TF)
             ma = ("ок" if ma_ok(cfg, closes, out[5][0]) else "боковик") if cfg["ma_filter"] else "выкл"
             print(f"{sym:6} {arrows}  MA {ma:7}  до 5м линии {d5 if d5 is not None else float('nan'):5.1f}%  "
                   f"до 1ч линии {d60 if d60 is not None else float('nan'):5.1f}%  "
                   f"{'СИГНАЛ ' + ('LONG' if d == 1 else 'SHORT') if d else '-'}"
                   f"{' (пропуск: BTC за 24ч в плюсе)' if short_blocked(cfg, d) else ''}")
-            time.sleep(0.1); continue
+            continue
+        silent = sym in quiet
+        quiet.discard(sym)
         if pos:
             pd = pos["dir"]
             tp = pos.get("tp") if cfg["take_rr"] else None     # тейк выключен — не следим и не пишем
@@ -459,9 +523,13 @@ def cycle(cfg, state, send, dry=False):
                 if stopped or t60 != od:
                     del seen[sym]; old = None; save_state(state)
             if d and not old and sym in cfg["coins"]:      # обычные входы только по своему списку
-                if short_blocked(cfg, d): log(skip_line(sym))   # в seen не пишем: сможет войти позже
+                if silent: seen[sym] = {"dir": d, "entry": c, "stop": out[cfg["stop_tf"]][1], "time": T}
+                elif short_blocked(cfg, d): log(skip_line(sym))   # в seen не пишем: сможет войти позже
                 else: new.append((sym, d, c, out, T))
-        time.sleep(0.15)
+    if not dry: state["quiet"] = sorted(quiet); save_state(state)
+    else:
+        print(f"\nМонет в списке: {len(cfg['coins'])}, без данных: {fails}. Сигналов сейчас: лонг {count[1]}, "
+              f"шорт {count[-1]}; шортов отсечено по BTC: {count['skip']}")
     skipped = []
     for sym, d, c, out, T in new:
         stop = out[cfg["stop_tf"]][1]
@@ -488,6 +556,7 @@ def main():
     cfg = load_cfg()
     dry = "--dry" in args
     if dry:
+        refresh_coins(cfg, {})
         print(f"Проверка {len(cfg['coins'])} монет (Bybit), {datetime.now():%d.%m %H:%M}")
         print("порядок: 5м 15м 30м 1ч 4ч")
         cycle(cfg, {"pos": {}}, print, dry=True); tt_dry(cfg); return
@@ -503,6 +572,7 @@ def main():
     if "--test" in args:
         send("✅ Тест: бот на связи."); return
     state = load_state()
+    refresh_coins(cfg, state, startup=True); save_state(state)
     send(f"✅ Бот запущен. Слежу за {len(cfg['coins'])} монетами, маржа {cfg['margin_usd']:g}$ с плечом x{cfg['leverage']:g}, "
          f"фильтр BTC {'вкл' if cfg['btc_filter'] else 'выкл'}.")
     last = None; bad = 0; alerted = False
@@ -510,6 +580,7 @@ def main():
         now = time.time(); bar = int(now) // 300
         if bar != last and (now % 300 >= 10 or last is None):
             last = bar
+            if refresh_coins(cfg, state): save_state(state)
             tt_step(cfg, state, send)
             fails = cycle(cfg, state, send)
             bad = bad + 1 if fails >= len(cfg["coins"]) // 2 else 0

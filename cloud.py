@@ -22,9 +22,20 @@ def api(path, **q):
         wait = _next[0] - time.time()
         _next[0] = max(_next[0], time.time()) + 0.07
     if wait > 0: time.sleep(wait)
-    r = bot.http(API + path + "?" + urllib.parse.urlencode(q))
-    if r.get("code") != "00000": raise RuntimeError(f"Bitget: {r.get('msg')}")
-    return r["data"]
+    for k in range(4):                           # повтор при ошибке и лимите запросов
+        r = bot.http(API + path + "?" + urllib.parse.urlencode(q))
+        if r.get("code") == "00000": return r["data"]
+        time.sleep(1 + k)
+    raise RuntimeError(f"Bitget: {r.get('msg')}")
+
+
+def candles(**q):
+    """Свечи с повтором, если пришёл пустой ответ."""
+    for k in range(3):
+        data = api("candles", **q)
+        if data: return data
+        time.sleep(1 + k)
+    raise RuntimeError("Bitget: пустой ответ")
 
 
 def rows(data):
@@ -38,9 +49,9 @@ def update(sym, m, pages):
     missing = (int(time.time() * 1000) - max(old)) // step + 3 if old else need
     if old and missing < 1000:
         bars = dict(old)
-        bars.update(rows(api("candles", symbol=sym, granularity=GRAN[m], limit=max(missing, 5))))
+        bars.update(rows(candles(symbol=sym, granularity=GRAN[m], limit=max(missing, 5))))
     else:
-        bars = rows(api("candles", symbol=sym, granularity=GRAN[m], limit=1000))
+        bars = rows(candles(symbol=sym, granularity=GRAN[m], limit=1000))
         while bars and len(bars) < need:
             more = rows(api("history-candles", symbol=sym, granularity=GRAN[m], limit=200, endTime=min(bars)))
             more = {t: v for t, v in more.items() if t not in bars}
@@ -57,7 +68,7 @@ def prefetch(coins):
         try: FRESH[key[:2]] = update(*key)
         except Exception as e: FRESH[key[:2]] = e
     keys = [(c + "USDT", m, p) for c in coins for m, p in bot.TF]
-    with ThreadPoolExecutor(8) as ex: list(ex.map(one, keys))
+    with ThreadPoolExecutor(4) as ex: list(ex.map(one, keys))
 
 
 def kline(sym, interval, pages=1):
@@ -68,6 +79,24 @@ def kline(sym, interval, pages=1):
 
 
 bot.kline = kline
+
+
+def bitget_universe(cfg):
+    """Как bot.fetch_universe, но по Bitget: isRwa отсекает акции, ETF, сырьё и индексы.
+    launchTime у Bitget пустой, поэтому возраст листинга — по числу дневных свечей."""
+    crypto = {x["symbol"] for x in api("contracts")
+              if x.get("symbolStatus") == "normal" and x.get("isRwa") != "YES" and x["symbol"].endswith("USDT")}
+    turnover = {x["symbol"]: float(x.get("usdtVolume") or 0) for x in api("tickers")}
+    out = []
+    for s in sorted(crypto, key=lambda s: -turnover.get(s, 0)):
+        if s[:-4] in cfg["exclude"]: continue
+        if len(api("candles", symbol=s, granularity="1D", limit=40)) <= bot.MIN_AGE // 86400: continue
+        out.append(s[:-4])
+        if len(out) == cfg["max_coins"]: break
+    return out
+
+
+bot.fetch_universe = bitget_universe
 
 
 def btc_dir_1h():
@@ -341,9 +370,9 @@ def config():
 
 def main():
     mode = os.environ.get("MODE") or (sys.argv[1] if len(sys.argv) > 1 else "run")
-    cfg = config(); coins = cfg["coins"]
+    cfg = config()
     if mode == "dry":
-        load_cache(); prefetch(coins)
+        load_cache(); bot.refresh_coins(cfg, {}); coins = cfg["coins"]; prefetch(coins)
         print(f"Проверка {len(coins)} монет (Bitget), {datetime.now():%d.%m %H:%M} UTC")
         print("порядок: 5м 15м 30м 1ч 4ч")
         fails = bot.cycle(cfg, {"pos": {}}, print, dry=True)
@@ -358,9 +387,13 @@ def main():
         print("Уровней TT получено:", len(bot.tt_load()))
         sys.exit(0 if send(cfg, f"✅ Тест: бот на связи (GitHub). Уровней от клуба получено: {len(bot.tt_load())}.") else 1)
     state = bot.load_state()
-    if not state.get("started"):
+    hello = not state.get("started") or not state.get("universe")     # самозапуски раз в ~5 часов не в счёт
+    bot.refresh_coins(cfg, state)
+    coins = cfg["coins"]
+    if hello:
         send(cfg, f"✅ Бот запущен на GitHub. Слежу за {len(coins)} монетами, маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}.")
-        state["started"] = True; bot.save_state(state); sync()
+        state["started"] = True
+    bot.save_state(state); sync()
     load_cache()
     end = time.time() + float(os.environ.get("RUN_SECONDS", 19500))
     bar = None
@@ -368,6 +401,7 @@ def main():
         now = time.time()
         # +60 с: 5-минутная свеча на границе периода уже закрыта
         if slot(now - 60) != state.get("slot"):
+            bot.refresh_coins(cfg, state); coins = cfg["coins"]
             watch = watch_list(coins, state)
             send(cfg, f"🔄 Проверка {stamp(now)} (UTC+7). Монет: {len(watch)}, "
                       f"открытых позиций: {len(state['pos'])}.")
