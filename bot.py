@@ -5,9 +5,8 @@
 Правила (те же, что в индикаторе и в бэктесте):
   ВХОД   : 5м, 15м, 30м и 1ч тренды в одну сторону + 4ч тренд туда же (ATR 150, множитель 12);
            цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
-           Необязательно: фильтр BTC 4ч (btc_filter в config.json).
+           BTC только советует (пометка в сообщении); жёсткий фильтр — btc_filter: true.
   СТОП   : за 15-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
-  ШОРТЫ  : не даются, пока BTC за 24ч в плюсе (btc_short_block). Лонгов это не касается.
   ТЕЙК   : нет (take_rr: 0; число > 0 включает тейк 1:N).
   ВЫХОД  : по стопу или когда 1-часовой тренд разворачивается. Потом можно входить снова.
   ЛИМИТ  : не больше max_open открытых позиций; лишние сигналы только называются одной строкой.
@@ -160,12 +159,16 @@ def btc_dir():
     return res[i][0]
 
 
-BTC24 = {"ret": None}      # изменение BTC за 24ч на последней проверке
+BTC24 = {"ret": None, "dir": None}   # BTC на последней проверке: изменение за 24ч и тренд
+BTC_TF = "4ч"              # таймфрейм btc_dir(); cloud.py ставит 1ч
 log = print                # cloud.py подменяет: лог там открытый
 
 
 def btc_ret24():
-    """close BTCUSDT на последней закрытой 5м свече / close 288 свечей назад - 1; None, если нет данных."""
+    """close BTCUSDT на последней закрытой 5м свече / close 288 свечей назад - 1; None, если нет данных.
+    Заодно запоминает тренд BTC для пометки в сообщениях."""
+    try: BTC24["dir"] = btc_dir()
+    except Exception as e: BTC24["dir"] = None; log(f"BTC тренд: нет данных ({type(e).__name__})")
     try:
         bars = kline("BTCUSDT", 5, 3)
         if bars[-1][0] + 300000 > int(time.time() * 1000): bars = bars[:-1]
@@ -180,6 +183,17 @@ def btc_ret24():
 def btc24_txt():
     r = BTC24["ret"]
     return "BTC 24ч: нет данных" if r is None else f"BTC 24ч: {r * 100:+.2f}%"
+
+
+def btc_advice(d):
+    """Совет по BTC для сделки в сторону d: сделку он не отменяет."""
+    ret, trend = BTC24["ret"], BTC24["dir"]
+    against = []
+    if trend is not None and trend != d: against.append(f"{BTC_TF} тренд {'вверх' if trend == 1 else 'вниз'}")
+    if ret is not None and ret * d < 0: against.append(f"за 24ч {ret * 100:+.2f}%")
+    if against: return "⚠️ BTC против: " + ", ".join(against)
+    if ret is None or trend is None: return "BTC: нет данных"
+    return f"✅ BTC по пути: за 24ч {ret * 100:+.2f}%"
 
 
 def short_blocked(cfg, d):
@@ -311,7 +325,7 @@ def msg_entry(cfg, sym, d, c, stop, out):
             + liq_warn(cfg, stop_pct) +
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
             f"{ma_txt}"
-            f"{btc24_txt()}\n"
+            f"{btc_advice(d)}\n"
             f"Если раньше стопа{' и тейка' if tp else ''} развернётся 1ч тренд — напишу закрывать.")
 
 

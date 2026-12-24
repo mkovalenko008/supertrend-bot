@@ -1,6 +1,6 @@
 {
- "btc_filter": true,
- "btc_short_block": true,
+ "btc_filter": false,
+ "btc_short_block": false,
  "max_dist_5m_percent": 2.0,
  "max_dist_1h_percent": 20.0,
  "coins": [

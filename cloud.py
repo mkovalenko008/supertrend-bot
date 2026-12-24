@@ -108,6 +108,7 @@ def btc_dir_1h():
 
 
 bot.btc_dir = btc_dir_1h
+bot.BTC_TF = "1ч"
 
 
 def load_cache():
@@ -182,6 +183,7 @@ def report(cfg, pos, prices, now):
             late.append((move, f"{head} — уже у стопа, жду проверку")); continue
         line = f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), открыта {age:.1f} дн"
         ok = (c - p["entry"]) * d <= LATE * abs(p["entry"] - p["stop"])
+        if ok: line += f"; {bot.btc_advice(d)}"
         (late if not ok else paused if bot.short_blocked(cfg, d) else ready).append((move, line))
     lines = [f"\n✅ МОЖНО ЗАЙТИ ({len(ready)}):"] + [x for _, x in sorted(ready)]
     lines += [f"\n⛔ ПОЗДНО, движение ушло ({len(late)}):"] + [x for _, x in sorted(late)]
@@ -227,7 +229,7 @@ def daily_report(cfg, state, now):
         prices = tickers()
     except Exception as e:
         print("Отчёт: нет цен:", type(e).__name__); return
-    FRESH.pop(("BTCUSDT", 5), None); bot.btc_ret24()     # свежие свечи, не с прошлой проверки
+    FRESH.pop(("BTCUSDT", 5), None); FRESH.pop(("BTCUSDT", 60), None); bot.btc_ret24()     # свежие свечи, не с прошлой проверки
     for part in pack_report(*report(cfg, state["pos"], prices, now)): send(cfg, part)
     state["report"] = day; bot.save_state(state); sync()
 
@@ -243,7 +245,7 @@ def short_entry(cfg, sym, d, c, stop, out):
             + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else "")
-            + f"; {bot.btc24_txt()}")
+            + f"; {bot.btc_advice(d)}")
 
 
 bot.msg_entry = short_entry
