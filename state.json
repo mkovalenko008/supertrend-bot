@@ -72,35 +72,16 @@
  "started": true,
  "slot": 499512,
  "report": "2026-12-26",
- "seen": {},
+ "seen": {
+  "BASED": {
+   "dir": 1,
+   "entry": 0.0597,
+   "stop": 0.0562482956173463,
+   "time": 1798217700000
+  }
+ },
  "primed": true,
- "quiet": [
-  "AT",
-  "BASED",
-  "BAT",
-  "BLESS",
-  "BREV",
-  "CATI",
-  "DASH",
-  "DOS",
-  "EIGEN",
-  "FORM",
-  "G",
-  "GALA",
-  "MON",
-  "POWR",
-  "PYTH",
-  "RECALL",
-  "RED",
-  "RUNE",
-  "SIREN",
-  "SUPER",
-  "SYRUP",
-  "TRB",
-  "UAI",
-  "USUAL",
-  "XTZ"
- ],
+ "quiet": [],
  "universe": {
   "day": "2026-12-26",
   "coins": [
