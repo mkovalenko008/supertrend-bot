@@ -86,7 +86,14 @@
  "started": true,
  "slot": 499538,
  "report": "2026-12-27",
- "seen": {},
+ "seen": {
+  "VVV": {
+   "dir": 1,
+   "entry": 33.184,
+   "stop": 31.082615895334914,
+   "time": 1798311300000
+  }
+ },
  "primed": true,
  "quiet": [],
  "universe": {
