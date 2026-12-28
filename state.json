@@ -182,30 +182,16 @@
    "entry": 0.1863,
    "stop": 0.19468119613640117,
    "time": 1798473300000
+  },
+  "ETC": {
+   "dir": -1,
+   "entry": 4.64,
+   "stop": 4.829479464775089,
+   "time": 1798476900000
   }
  },
  "primed": true,
- "quiet": [
-  "ARX",
-  "BANK",
-  "BGB",
-  "EGLD",
-  "ELSA",
-  "ETC",
-  "ETHFI",
-  "FF",
-  "GRASS",
-  "H",
-  "KAITO",
-  "ONG",
-  "PRL",
-  "RAY",
-  "SENT",
-  "TRUST",
-  "TRX",
-  "VTHO",
-  "ZK"
- ],
+ "quiet": [],
  "universe": {
   "day": "2026-12-29",
   "coins": [
