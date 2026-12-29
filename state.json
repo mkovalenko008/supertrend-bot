@@ -131,6 +131,14 @@
    "usd": 25,
    "tp": 0.0260098,
    "tp_since": 1798555800000
+  },
+  "KAIA": {
+   "dir": -1,
+   "entry": 0.02365,
+   "stop": 0.024677349367117397,
+   "time": 1798563300000,
+   "usd": 25,
+   "tp": 0.022231
   }
  },
  "started": true,
@@ -138,29 +146,7 @@
  "report": "2026-12-30",
  "seen": {},
  "primed": true,
- "quiet": [
-  "ACH",
-  "AEVO",
-  "BANANA",
-  "BILL",
-  "CC",
-  "CETUS",
-  "GIGGLE",
-  "HAEDAL",
-  "HUMA",
-  "HYPER",
-  "JCT",
-  "KMNO",
-  "LAB",
-  "LSK",
-  "METIS",
-  "MORPHO",
-  "NMR",
-  "PHA",
-  "ROBO",
-  "SPK",
-  "ZRX"
- ],
+ "quiet": [],
  "universe": {
   "day": "2026-12-30",
   "coins": [
