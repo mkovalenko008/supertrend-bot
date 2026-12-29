@@ -7,7 +7,7 @@
            цена не дальше 2% от 5-минутной линии и не дальше 20% от 1-часовой.
            BTC только советует (пометка в сообщении); жёсткий фильтр — btc_filter: true.
   СТОП   : за 15-минутной линией на момент входа (stop_tf; стоп-ордер на бирже, не двигается).
-  ТЕЙК   : нет (take_rr: 0; число > 0 включает тейк 1:N).
+  ТЕЙК   : take_pct % движения цены от входа (6% = 30% маржи при x5); 0 — без тейка. Стоп не подтягивается.
   ВЫХОД  : по стопу или когда 1-часовой тренд разворачивается. Потом можно входить снова.
   ЛИМИТ  : не больше max_open открытых позиций; лишние сигналы только называются одной строкой.
   МОНЕТЫ : топ max_coins крипто-перпов USDT по обороту за 24ч, листинг старше 30 дней; список раз в сутки.
@@ -41,6 +41,7 @@ DEFAULT = {
     "ma_slope_bars": 30,
     "stop_tf": 15,
     "take_rr": 0,
+    "take_pct": 6,          # тейк: % движения цены от входа; 0 — выключен
     "max_open": 6,
     "tt_window_hours": 48,
     "tt_stale_days": 7,
@@ -297,8 +298,13 @@ def ensure_chat(cfg):
 
 
 def take(cfg, c, stop):
-    """Цена тейка: take_rr расстояний до стопа в сторону сделки; None, если тейк выключен."""
+    """Цена тейка: take_pct % от входа (или take_rr расстояний до стопа); None, если тейк выключен."""
+    if cfg["take_pct"]: return c * (1 + (1 if c > stop else -1) * cfg["take_pct"] / 100)
     return c + (c - stop) * cfg["take_rr"] if cfg["take_rr"] else None
+
+
+def take_pct(c, tp):
+    return abs(tp - c) / c * 100
 
 
 def liq_warn(cfg, stop_pct):
@@ -309,7 +315,7 @@ def liq_warn(cfg, stop_pct):
 def msg_entry(cfg, sym, d, c, stop, out):
     stop_pct = abs(c - stop) / c * 100
     tp = take(cfg, c, stop)
-    tp_txt = (f"Тейк: {fp(tp)}  (1:{cfg['take_rr']:g}, {stop_pct * cfg['take_rr']:.1f}%) — поставь тейк-ордер\n"
+    tp_txt = (f"Тейк: {fp(tp)}  ({take_pct(c, tp):.1f}%) — поставь тейк-ордер\n"
               if tp else "")
     pos_usd = cfg["margin_usd"] * cfg["leverage"]
     side = "ЛОНГ" if d == 1 else "ШОРТ"
@@ -321,7 +327,7 @@ def msg_entry(cfg, sym, d, c, stop, out):
             f"{tp_txt}"
             f"Позиция: {pos_usd:g}$ (маржа {cfg['margin_usd']:g}$, плечо x{cfg['leverage']:g}, изолированная)\n"
             f"По стопу ≈ -{pos_usd * stop_pct / 100:.2f}$"
-            + (f", по тейку ≈ +{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$" if tp else "") + "\n"
+            + (f", по тейку ≈ +{pos_usd * take_pct(c, tp) / 100:.2f}$" if tp else "") + "\n"
             + liq_warn(cfg, stop_pct) +
             f"Тренд 5м/15м/30м/1ч/4ч: все {'вверх' if d == 1 else 'вниз'}\n"
             f"{ma_txt}"
@@ -504,13 +510,14 @@ def cycle(cfg, state, send, dry=False):
         quiet.discard(sym)
         if pos:
             pd = pos["dir"]
-            tp = pos.get("tp") if cfg["take_rr"] else None     # тейк выключен — не следим и не пишем
+            on = cfg["take_pct"] or cfg["take_rr"]
+            tp = pos.get("tp") if on else None     # тейк выключен — не следим и не пишем
             hit = None
             for ts, (o_, h_, l_, c_) in b5:
                 if ts <= pos["time"]: continue
                 # в одной свече и стоп, и тейк — считаем стопом
                 if (pd == 1 and l_ <= pos["stop"]) or (pd == -1 and h_ >= pos["stop"]): hit = "stop"; break
-                if tp and ((pd == 1 and h_ >= tp) or (pd == -1 and l_ <= tp)): hit = "tp"; break
+                if tp and ts >= pos.get("tp_since", 0) and ((pd == 1 and h_ >= tp) or (pd == -1 and l_ <= tp)): hit = "tp"; break
             usd = pos.get("usd")                    # у старых позиций размер другой, сумму не считаем
             def money(price):
                 v = usd * (price / pos["entry"] - 1) * pd if usd else None
@@ -528,6 +535,15 @@ def cycle(cfg, state, send, dry=False):
                      f"и убери {orders}.\nВход был {fp(pos['entry'])}, сейчас {fp(c)} ({pl:+.1f}% без плеча{money(c)}).")
             if hit or t60 != pd:
                 del state["pos"][sym]; save_state(state)
+            elif on and "tp" not in pos:       # открыта до включения тейка: ставим и один раз сообщаем
+                pos["tp"] = take(cfg, pos["entry"], pos["stop"]); pos["tp_since"] = int(time.time()) // 300 * 300000
+                gain = (c / pos["entry"] - 1) * 100 * pd
+                reached = gain >= take_pct(pos["entry"], pos["tp"])
+                send(f"🎯 {'ЛОНГ' if pd == 1 else 'ШОРТ'} {sym}: " +
+                     (f"уже {gain:+.1f}%, больше тейка — фиксируй по рынку" if reached
+                      else f"поставь тейк {fp(pos['tp'])} (вход {fp(pos['entry'])}, сейчас {gain:+.1f}%)"))
+                if reached: pos["tp"] = None      # тейк не ставим, дальше ведём по стопу и развороту 1ч
+                save_state(state)
         else:
             old = seen.get(sym)
             if old:                          # учтённый сигнал «живёт», пока не стоп и не разворот 1ч

@@ -181,7 +181,7 @@ def report(cfg, pos, prices, now):
         risk = (c - p["stop"]) * d
         if risk <= 0:
             late.append((move, f"{head} — уже у стопа, жду проверку")); continue
-        line = f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), открыта {age:.1f} дн"
+        line = f"{head}, стоп {bot.fp(p['stop'])} ({risk / c * 100:.1f}%), открыта {age:.1f} дн" + (f", тейк {bot.fp(p['tp'])}" if p.get("tp") else "")
         ok = (c - p["entry"]) * d <= LATE * abs(p["entry"] - p["stop"])
         if ok: line += f"; {bot.btc_advice(d)}"
         (late if not ok else paused if bot.short_blocked(cfg, d) else ready).append((move, line))
@@ -241,7 +241,7 @@ def short_entry(cfg, sym, d, c, stop, out):
     pos_usd = cfg["margin_usd"] * cfg["leverage"]
     return (f"{'🟢 ЛОНГ' if d == 1 else '🔴 ШОРТ'} {sym}: вход {bot.fp(c)}, стоп {bot.fp(stop)} "
             f"({stop_pct:.1f}%, ≈-{pos_usd * stop_pct / 100:.2f}$)"
-            + (f", тейк {bot.fp(tp)} ({stop_pct * cfg['take_rr']:.1f}%, ≈+{pos_usd * stop_pct * cfg['take_rr'] / 100:.2f}$)" if tp else "")
+            + (f", тейк {bot.fp(tp)} ({bot.take_pct(c, tp):.1f}%, ≈+{pos_usd * bot.take_pct(c, tp) / 100:.2f}$)" if tp else "")
             + (" ⚠️ стоп близко к ликвидации, пропусти" if bot.liq_warn(cfg, stop_pct) else "")
             + (f"; MA{cfg['ma_period']}: цена {'выше' if d == 1 else 'ниже'}, наклон {'вверх' if d == 1 else 'вниз'}"
                if cfg["ma_filter"] else "")

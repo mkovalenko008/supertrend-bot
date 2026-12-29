@@ -310,6 +310,7 @@
  "ma_slope_bars": 30,
  "stop_tf": 15,
  "take_rr": 0,
+ "take_pct": 6,
  "margin_usd": 5,
  "leverage": 5,
  "max_open": 150,
