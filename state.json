@@ -94,6 +94,14 @@
    "time": 1798671300000,
    "usd": 25,
    "tp": 0.00348646
+  },
+  "TRUMP": {
+   "dir": -1,
+   "entry": 0.7291,
+   "stop": 0.7689123117314283,
+   "time": 1798736100000,
+   "usd": 25,
+   "tp": 0.6853539999999999
   }
  },
  "started": true,
@@ -101,32 +109,7 @@
  "report": "2027-01-01",
  "seen": {},
  "primed": true,
- "quiet": [
-  "ASTER",
-  "BANANAS31",
-  "BEAM",
-  "BIRB",
-  "EGLD",
-  "EIGEN",
-  "ENJ",
-  "FLUID",
-  "MET",
-  "MINA",
-  "MORPHO",
-  "PEOPLE",
-  "PI",
-  "POPCAT",
-  "PROVE",
-  "RENDER",
-  "SAFE",
-  "SOMI",
-  "TNSR",
-  "TRIA",
-  "TURBO",
-  "VET",
-  "W",
-  "ZKP"
- ],
+ "quiet": [],
  "universe": {
   "day": "2027-01-01",
   "coins": [
